@@ -19,63 +19,67 @@ pub(crate) fn build_gradient_lut(stops: &FloatList, color_count: usize, opacity:
   };
   let uniform_alpha = uniform_stop_alpha.map(|alpha| ((alpha * opacity).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
 
+  let color = |index: usize| {
+    let base = index.saturating_mul(4);
+    (
+      data.get(base).copied().unwrap_or(0.0),
+      data.get(base + 1).copied().unwrap_or(0.0),
+      data.get(base + 2).copied().unwrap_or(0.0),
+      data.get(base + 3).copied().unwrap_or(0.0),
+    )
+  };
+  let opacity_stop = |index: usize| {
+    let base = index.saturating_mul(2);
+    (opac.get(base).copied().unwrap_or(0.0), opac.get(base + 1).copied().unwrap_or(1.0))
+  };
+  let first_color = color(0);
+  let last_color = color(n.saturating_sub(1));
+  let first_opac = opacity_stop(0);
+  let last_opac = opacity_stop(opacity_stop_count.saturating_sub(1));
+  // Since `t` advances monotonically across 0..GRADIENT_LUT_SIZE, any stop
+  // with `stop.t < t` remains `< t` for all later slots — even if stops are
+  // unsorted. Advancing a cursor keeps LUT construction O(1024 + stops).
+  let mut color_idx = 1usize;
+  let mut opac_idx = 1usize;
+
   for (i, slot) in lut.iter_mut().enumerate() {
     let t = i as f32 / (GRADIENT_LUT_SIZE - 1) as f32;
-    let color = |index: usize| {
-      let base = index.saturating_mul(4);
-      (
-        data.get(base).copied().unwrap_or(0.0),
-        data.get(base + 1).copied().unwrap_or(0.0),
-        data.get(base + 2).copied().unwrap_or(0.0),
-        data.get(base + 3).copied().unwrap_or(0.0),
-      )
-    };
-    let first = color(0);
-    let last = color(n.saturating_sub(1));
     let (r, g, b) = if n == 0 {
       (1.0, 1.0, 1.0)
-    } else if t <= first.0 {
-      (first.1, first.2, first.3)
-    } else if t >= last.0 {
-      (last.1, last.2, last.3)
+    } else if t <= first_color.0 {
+      (first_color.1, first_color.2, first_color.3)
+    } else if t >= last_color.0 {
+      (last_color.1, last_color.2, last_color.3)
     } else {
-      let mut out = (last.1, last.2, last.3);
-      for index in 1..n {
-        let p0 = color(index - 1);
-        let p1 = color(index);
-        if t <= p1.0 {
-          let f = if p1.0 > p0.0 { ((t - p0.0) / (p1.0 - p0.0)).clamp(0.0, 1.0) } else { 1.0 };
-          out = (p0.1 + (p1.1 - p0.1) * f, p0.2 + (p1.2 - p0.2) * f, p0.3 + (p1.3 - p0.3) * f);
-          break;
-        }
+      while color_idx < n && color(color_idx).0 < t {
+        color_idx += 1;
       }
-      out
+      if color_idx < n {
+        let p0 = color(color_idx - 1);
+        let p1 = color(color_idx);
+        let f = if p1.0 > p0.0 { ((t - p0.0) / (p1.0 - p0.0)).clamp(0.0, 1.0) } else { 1.0 };
+        (p0.1 + (p1.1 - p0.1) * f, p0.2 + (p1.2 - p0.2) * f, p0.3 + (p1.3 - p0.3) * f)
+      } else {
+        (last_color.1, last_color.2, last_color.3)
+      }
     };
     let stop_alpha = if opacity_stop_count == 0 {
       1.0
+    } else if t <= first_opac.0 {
+      first_opac.1
+    } else if t > last_opac.0 {
+      last_opac.1
     } else {
-      let opacity_stop = |index: usize| {
-        let base = index.saturating_mul(2);
-        (opac.get(base).copied().unwrap_or(0.0), opac.get(base + 1).copied().unwrap_or(1.0))
-      };
-      let first = opacity_stop(0);
-      let last = opacity_stop(opacity_stop_count - 1);
-      if t <= first.0 {
-        first.1
-      } else if t > last.0 {
-        last.1
+      while opac_idx < opacity_stop_count && opacity_stop(opac_idx).0 < t {
+        opac_idx += 1;
+      }
+      if opac_idx < opacity_stop_count {
+        let p0 = opacity_stop(opac_idx - 1);
+        let p1 = opacity_stop(opac_idx);
+        let f = if p1.0 > p0.0 { ((t - p0.0) / (p1.0 - p0.0)).clamp(0.0, 1.0) } else { 1.0 };
+        p0.1 + (p1.1 - p0.1) * f
       } else {
-        let mut out = last.1;
-        for index in 1..opacity_stop_count {
-          let p0 = opacity_stop(index - 1);
-          let p1 = opacity_stop(index);
-          if t <= p1.0 {
-            let f = if p1.0 > p0.0 { ((t - p0.0) / (p1.0 - p0.0)).clamp(0.0, 1.0) } else { 1.0 };
-            out = p0.1 + (p1.1 - p0.1) * f;
-            break;
-          }
-        }
-        out
+        last_opac.1
       }
     };
     let a = (stop_alpha * opacity).clamp(0.0, 1.0);
@@ -437,9 +441,9 @@ impl Canvas<'_> {
     let raster = self.raster.as_mut().expect("fresh gradient requires dense rasterizer");
     raster.reset();
     raster.fill_contours_translated(contours, translation.x, translation.y);
-    let capture = cache.capture_enabled();
+    let (row_cap, data_cap) = if cache.capture_enabled() { raster.capture_capacities() } else { (0, 0) };
+    let capture = cache.capture_enabled() && row_cap.saturating_mul(12).saturating_add(data_cap) <= COV_ENTRY_MAX;
     let mut entry = if capture && w.saturating_mul(self.h) <= 160 * 160 {
-      let (row_cap, data_cap) = raster.capture_capacities();
       CovEntry {
         rows: Vec::with_capacity(row_cap),
         data: PlaneData::Cov(Vec::with_capacity(data_cap)),
@@ -676,8 +680,9 @@ impl Canvas<'_> {
     let raster = self.raster.as_mut().expect("fresh gradient requires dense rasterizer");
     raster.reset();
     raster.fill_contours_translated(contours, translation.x, translation.y);
+    let (row_cap, data_cap) = if capture { raster.capture_capacities() } else { (0, 0) };
+    let capture = capture && row_cap.saturating_mul(12).saturating_add(data_cap) <= COV_ENTRY_MAX;
     let mut entry = if capture && w.saturating_mul(self.h) <= 160 * 160 {
-      let (row_cap, data_cap) = raster.capture_capacities();
       CovEntry {
         rows: Vec::with_capacity(row_cap),
         data: PlaneData::Cov(Vec::with_capacity(data_cap)),

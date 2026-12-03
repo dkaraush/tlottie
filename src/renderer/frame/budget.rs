@@ -162,14 +162,14 @@ impl<'a, R: FrameRenderer> GuardedRenderer<'a, R> {
   fn pixels(&self, times: usize) -> Result<()> {
     Budget::charge(&self.pixels, self.width.saturating_mul(self.height).saturating_mul(times), self.pixel_limit, Limit::RenderPixels)
   }
-  fn geometry(&mut self, geometry: &mut Geometry<'_>) -> Result<()> {
+  fn geometry(&mut self, geometry: &mut Geometry<'_>, weight: usize) -> Result<()> {
     let translation = geometry.raw_translation();
     if !translation.x.is_finite() || !translation.y.is_finite() {
       return Err(Error::LimitExceeded(Limit::PathCoordinate));
     }
     if let Some(cost) = self.pixel_costs.get(&geometry.cache_key) {
       geometry.raster_mode = Some(cost.sparse);
-      return Budget::charge(&self.pixels, cost.pixels, self.pixel_limit, Limit::RenderPixels);
+      return Budget::charge(&self.pixels, cost.pixels.saturating_mul(weight), self.pixel_limit, Limit::RenderPixels);
     }
     let metrics = crate::geometry::RasterMetrics::new(geometry.raw_contours());
     if !metrics.perim.is_finite() {
@@ -183,7 +183,8 @@ impl<'a, R: FrameRenderer> GuardedRenderer<'a, R> {
     let pixels = if x0 <= x1 && y0 <= y1 {
       let w = (x1.ceil().clamp(0.0, self.width as f32) - x0.floor().clamp(0.0, self.width as f32)).max(0.0) as usize;
       let h = (y1.ceil().clamp(0.0, self.height as f32) - y0.floor().clamp(0.0, self.height as f32)).max(0.0) as usize;
-      let pixels = w.saturating_mul(h);
+      let perim = metrics.perim.max(0.0).min(usize::MAX as f32) as usize;
+      let pixels = w.saturating_mul(h).max(perim);
       if self.pixel_costs.len() >= 512 {
         self.pixel_costs.clear();
       }
@@ -201,7 +202,7 @@ impl<'a, R: FrameRenderer> GuardedRenderer<'a, R> {
       // bounding-box charge across frames; on a miss charge the full canvas.
       self.width.saturating_mul(self.height)
     };
-    Budget::charge(&self.pixels, pixels, self.pixel_limit, Limit::RenderPixels)
+    Budget::charge(&self.pixels, pixels.saturating_mul(weight), self.pixel_limit, Limit::RenderPixels)
   }
 }
 impl<R: FrameRenderer> FrameRenderer for GuardedRenderer<'_, R> {
@@ -227,7 +228,15 @@ impl<R: FrameRenderer> FrameRenderer for GuardedRenderer<'_, R> {
     if self.error.is_some() {
       return;
     }
-    let result = self.geometry(&mut geometry);
+    let weight = match &paint {
+      Paint::Solid(_) => 1,
+      Paint::Gradient(gradient) => match gradient.kind {
+        GradientKind::Linear { .. } => 2,
+        GradientKind::Radial { .. } => 4,
+        GradientKind::Focal { .. } => 8,
+      },
+    };
+    let result = self.geometry(&mut geometry, weight);
     if self.accept(result) {
       self.inner.draw(geometry, paint);
     }
@@ -236,7 +245,7 @@ impl<R: FrameRenderer> FrameRenderer for GuardedRenderer<'_, R> {
     if self.error.is_some() {
       return;
     }
-    let result = self.geometry(&mut geometry).and_then(|()| self.pixels(3));
+    let result = self.geometry(&mut geometry, 1).and_then(|()| self.pixels(3));
     if self.accept(result) {
       self.inner.apply_mask(geometry, mode, inverted, opacity, first, last);
     }
@@ -477,25 +486,32 @@ mod tests {
     );
     assert_eq!(guarded.status(), Ok(()));
     let costs = guarded.pixel_costs;
-    let expected_draws = Limits::default().max_render_pixels / (64 * 64);
-    for kind in [
-      GradientKind::Linear {
-        sx: 0.0,
-        sy: 0.0,
-        dx: 1.0,
-        dy: 1.0,
-        inv_len_sq: 0.5,
-      },
-      GradientKind::Radial { sx: 0.0, sy: 0.0, inv_r: 1.0 },
-      GradientKind::Focal {
-        fx: 0.0,
-        fy: 0.0,
-        dx: 1.0,
-        dy: 0.0,
-        a: 1.0,
-        r: 1.0,
-      },
+    let base_draws = Limits::default().max_render_pixels / (64 * 64);
+    for (kind, weight) in [
+      (
+        GradientKind::Linear {
+          sx: 0.0,
+          sy: 0.0,
+          dx: 1.0,
+          dy: 1.0,
+          inv_len_sq: 0.5,
+        },
+        2,
+      ),
+      (GradientKind::Radial { sx: 0.0, sy: 0.0, inv_r: 1.0 }, 4),
+      (
+        GradientKind::Focal {
+          fx: 0.0,
+          fy: 0.0,
+          dx: 1.0,
+          dy: 0.0,
+          a: 1.0,
+          r: 1.0,
+        },
+        8,
+      ),
     ] {
+      let expected_draws = base_draws / weight;
       let gradient = GradientPaint {
         rule: Rule::NonZero,
         lut: GradientLut::new([u32::MAX; GRADIENT_LUT_SIZE], Some(255)),

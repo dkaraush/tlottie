@@ -490,3 +490,76 @@ fn asset_indices_resolve_forward_missing_and_duplicate_ids() {
     assert_eq!(comp.assets[0].layers[0].asset_index, Some(2));
   }
 }
+
+#[test]
+fn repeater_product_limit_enforces_stacked_and_nested_groups() {
+  // 15 * 15 * 15 = 3375 > default 256 in one group.
+  let stacked = r#"{"w":64,"h":64,"fr":60,"ip":0,"op":2,"layers":[{"ty":4,"shapes":[{"ty":"gr","it":[
+    {"ty":"rc","p":{"k":[0,0]},"s":{"k":[10,10]}},
+    {"ty":"fl","c":{"k":[1,1,1,1]}},
+    {"ty":"rp","c":{"k":15},"o":{"k":0},"tr":{}},
+    {"ty":"rp","c":{"k":15},"o":{"k":0},"tr":{}},
+    {"ty":"rp","c":{"k":15},"o":{"k":0},"tr":{}}
+  ]}]}]}"#;
+  assert_eq!(parse(stacked).unwrap_err(), Error::LimitExceeded(Limit::RepeaterProductPerGroup));
+
+  // Nested groups: inner 16 * outer 17 = 272 > default 256.
+  let nested = r#"{"w":64,"h":64,"fr":60,"ip":0,"op":2,"layers":[{"ty":4,"shapes":[{"ty":"gr","it":[
+    {"ty":"gr","it":[
+      {"ty":"rc","p":{"k":[0,0]},"s":{"k":[10,10]}},
+      {"ty":"fl","c":{"k":[1,1,1,1]}},
+      {"ty":"rp","c":{"k":16},"o":{"k":0},"tr":{}}
+    ]},
+    {"ty":"rp","c":{"k":17},"o":{"k":0},"tr":{}}
+  ]}]}]}"#;
+  assert_eq!(parse(nested).unwrap_err(), Error::LimitExceeded(Limit::RepeaterProductPerGroup));
+
+  // Sibling groups with no compounding outer repeater stay within limit (16 + 16 = 32 <= 256).
+  let siblings = r#"{"w":64,"h":64,"fr":60,"ip":0,"op":2,"layers":[{"ty":4,"shapes":[{"ty":"gr","it":[
+    {"ty":"gr","it":[
+      {"ty":"rc","p":{"k":[0,0]},"s":{"k":[10,10]}},
+      {"ty":"fl","c":{"k":[1,1,1,1]}},
+      {"ty":"rp","c":{"k":16},"o":{"k":0},"tr":{}}
+    ]},
+    {"ty":"gr","it":[
+      {"ty":"rc","p":{"k":[20,0]},"s":{"k":[10,10]}},
+      {"ty":"fl","c":{"k":[1,1,1,1]}},
+      {"ty":"rp","c":{"k":16},"o":{"k":0},"tr":{}}
+    ]}
+  ]}]}]}"#;
+  assert!(parse(siblings).is_ok());
+
+  // Sibling fan-out exceeding the cumulative repeater cap (200 + 200 = 400 > 256) is rejected.
+  let sibling_fanout = r#"{"w":64,"h":64,"fr":60,"ip":0,"op":2,"layers":[{"ty":4,"shapes":[
+    {"ty":"gr","it":[
+      {"ty":"rc","p":{"k":[0,0]},"s":{"k":[10,10]}},
+      {"ty":"fl","c":{"k":[1,1,1,1]}},
+      {"ty":"rp","c":{"k":20},"o":{"k":0},"tr":{}},
+      {"ty":"rp","c":{"k":10},"o":{"k":0},"tr":{}}
+    ]},
+    {"ty":"gr","it":[
+      {"ty":"rc","p":{"k":[20,0]},"s":{"k":[10,10]}},
+      {"ty":"fl","c":{"k":[1,1,1,1]}},
+      {"ty":"rp","c":{"k":20},"o":{"k":0},"tr":{}},
+      {"ty":"rp","c":{"k":10},"o":{"k":0},"tr":{}}
+    ]}
+  ]}]}"#;
+  assert_eq!(parse(sibling_fanout).unwrap_err(), Error::LimitExceeded(Limit::RepeaterProductPerGroup));
+
+  // Multi-layer fan-out exceeding the composition-wide cap (200 + 200 = 400 > 256) is rejected.
+  let layer_fanout = r#"{"w":64,"h":64,"fr":60,"ip":0,"op":2,"layers":[
+    {"ty":4,"shapes":[{"ty":"gr","it":[
+      {"ty":"rc","p":{"k":[0,0]},"s":{"k":[10,10]}},
+      {"ty":"fl","c":{"k":[1,1,1,1]}},
+      {"ty":"rp","c":{"k":20},"o":{"k":0},"tr":{}},
+      {"ty":"rp","c":{"k":10},"o":{"k":0},"tr":{}}
+    ]}]},
+    {"ty":4,"shapes":[{"ty":"gr","it":[
+      {"ty":"rc","p":{"k":[20,0]},"s":{"k":[10,10]}},
+      {"ty":"fl","c":{"k":[1,1,1,1]}},
+      {"ty":"rp","c":{"k":20},"o":{"k":0},"tr":{}},
+      {"ty":"rp","c":{"k":10},"o":{"k":0},"tr":{}}
+    ]}]}
+  ]}"#;
+  assert_eq!(parse(layer_fanout).unwrap_err(), Error::LimitExceeded(Limit::RepeaterProductPerGroup));
+}

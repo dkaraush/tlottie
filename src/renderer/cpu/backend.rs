@@ -376,20 +376,7 @@ impl CPURenderer {
       self.state.put_raster(raster);
     }
     if let Some(accumulator) = self.mask_accumulator.as_mut() {
-      for (current, &sample) in accumulator.iter_mut().zip(&coverage) {
-        let mut contribution = u32::from(sample);
-        if inverted {
-          contribution = 255 - contribution;
-        }
-        contribution = (contribution * u32::from(opacity) + 127) / 255;
-        let old = u32::from(*current);
-        *current = match mode {
-          b's' => ((old * (255 - contribution) + 127) / 255) as u8,
-          b'i' => ((old * contribution + 127) / 255) as u8,
-          b'f' => old.abs_diff(contribution) as u8,
-          _ => (contribution + ((255 - contribution) * old + 127) / 255) as u8,
-        };
-      }
+      crate::simd::alpha_mask_combine(accumulator, &coverage, mode, inverted, opacity);
     }
     self.state.put_u8(coverage);
     if last {

@@ -322,12 +322,17 @@ fn lut_indices(t: __m256, valid: __m256, scale: __m256) -> __m256i {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn lut_gather(lut: &[u32], idx: __m256i) -> __m256i {
-  let sentinel = _mm256_andnot_si256(_mm256_cmpgt_epi32(_mm256_setzero_si256(), idx), _mm256_set1_epi32(-1));
-  // SAFETY: the gather mask guarantees masked-off (sentinel) lanes never touch
-  // memory; valid lanes are < lut.len() by construction of `lut_indices`.
+  if lut.is_empty() {
+    return _mm256_setzero_si256();
+  }
+  let max_idx = _mm256_set1_epi32((lut.len() - 1).min(i32::MAX as usize) as i32);
+  let clamped = _mm256_min_epi32(idx, max_idx);
+  let sentinel = _mm256_andnot_si256(_mm256_cmpgt_epi32(_mm256_setzero_si256(), clamped), _mm256_set1_epi32(-1));
+  // SAFETY: `lut` is non-empty, the gather mask clears every negative/sentinel
+  // lane, and `clamped <= lut.len() - 1`, so all unmasked lanes are in bounds.
   #[allow(unsafe_code)]
   unsafe {
-    _mm256_mask_i32gather_epi32(_mm256_setzero_si256(), lut.as_ptr().cast(), idx, sentinel, 4)
+    _mm256_mask_i32gather_epi32(_mm256_setzero_si256(), lut.as_ptr().cast(), clamped, sentinel, 4)
   }
 }
 

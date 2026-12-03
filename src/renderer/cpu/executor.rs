@@ -91,6 +91,7 @@ pub(crate) struct RenderScratch {
 #[path = "coverage.rs"]
 mod coverage;
 use coverage::*;
+pub(crate) use coverage::COV_ENTRY_MAX;
 pub(crate) use coverage::{mode_s_wins, pack_span, unpack_span, CovCache, CovEntry, PlaneData, SPAN_CAPTURE_MAX};
 
 /// Bound on recycled point buffers (each typically 4-26 points).
@@ -817,6 +818,12 @@ fn for_rows_boxed(pixels: &mut [u32], w: usize, b: DirtyBox, mut f: impl FnMut(u
   }
 }
 
+#[inline(always)]
+fn div255_round(x: u32) -> u32 {
+  let t = x + 128;
+  (t + (t >> 8)) >> 8
+}
+
 pub(crate) fn modulate(pixels: &mut [u32], mask: &[u8]) {
   for (px, &mk) in pixels.iter_mut().zip(mask.iter()) {
     if mk == 255 {
@@ -828,10 +835,10 @@ pub(crate) fn modulate(pixels: &mut [u32], mask: &[u8]) {
     }
     let m = u32::from(mk);
     let p = *px;
-    let a = (((p >> 24) & 0xff) * m + 127) / 255;
-    let r = (((p >> 16) & 0xff) * m + 127) / 255;
-    let g = (((p >> 8) & 0xff) * m + 127) / 255;
-    let b = ((p & 0xff) * m + 127) / 255;
+    let a = div255_round(((p >> 24) & 0xff) * m);
+    let r = div255_round(((p >> 16) & 0xff) * m);
+    let g = div255_round(((p >> 8) & 0xff) * m);
+    let b = div255_round((p & 0xff) * m);
     *px = (a << 24) | (r << 16) | (g << 8) | b;
   }
 }
@@ -843,9 +850,18 @@ pub(crate) fn apply_matte(dst: &mut [u32], src: &[u32], kind: u8, source_opacity
     crate::simd::apply_matte_alpha(dst, src, source_opacity, kind == 2);
     return;
   }
+  let (low_weight, high_weight) = match order {
+    crate::ChannelOrder::Rgba => (299u32, 114u32),
+    crate::ChannelOrder::Bgra => (114u32, 299u32),
+  };
+  let inverted = kind != 3;
   for (d, &s) in dst.iter_mut().zip(src.iter()) {
-    let scaled_alpha = luma_premult(s, order);
-    let factor = if kind == 3 { scaled_alpha } else { 255 - scaled_alpha };
+    let p = *d;
+    if p == 0 {
+      continue;
+    }
+    let scaled_alpha = luma_premult_weights(s, low_weight, high_weight);
+    let factor = if inverted { 255 - scaled_alpha } else { scaled_alpha };
     if factor == 255 {
       continue;
     }
@@ -853,11 +869,10 @@ pub(crate) fn apply_matte(dst: &mut [u32], src: &[u32], kind: u8, source_opacity
       *d = 0;
       continue;
     }
-    let p = *d;
-    let a = (((p >> 24) & 0xff) * factor + 127) / 255;
-    let r = (((p >> 16) & 0xff) * factor + 127) / 255;
-    let g = (((p >> 8) & 0xff) * factor + 127) / 255;
-    let b = ((p & 0xff) * factor + 127) / 255;
+    let a = div255_round(((p >> 24) & 0xff) * factor);
+    let r = div255_round(((p >> 16) & 0xff) * factor);
+    let g = div255_round(((p >> 8) & 0xff) * factor);
+    let b = div255_round((p & 0xff) * factor);
     *d = (a << 24) | (r << 16) | (g << 8) | b;
   }
 }
@@ -865,13 +880,8 @@ pub(crate) fn apply_matte(dst: &mut [u32], src: &[u32], kind: u8, source_opacity
 /// Luma of a premultiplied pixel, rlottie semantics: unpremultiply, then
 /// Rec.601 weights on the straight color (the matte's own alpha does not
 /// scale the luma).
-///
-/// The ONLY place in the pipeline where a channel's identity matters, since
-/// the Rec.601 weights differ per channel: under [`ChannelOrder::Bgra`] the
-/// low byte holds blue and bits 16..24 hold red, so the two weights trade
-/// places. Everything else blends channels independently and needs no such
-/// knowledge.
-fn luma_premult(p: u32, order: crate::ChannelOrder) -> u32 {
+#[inline(always)]
+fn luma_premult_weights(p: u32, low_weight: u32, high_weight: u32) -> u32 {
   let a = (p >> 24) & 0xff;
   if a == 0 {
     return 0;
@@ -884,10 +894,6 @@ fn luma_premult(p: u32, order: crate::ChannelOrder) -> u32 {
     g = (g * 255) / a;
     high = (high * 255) / a;
   }
-  let (low_weight, high_weight) = match order {
-    crate::ChannelOrder::Rgba => (299, 114),
-    crate::ChannelOrder::Bgra => (114, 299),
-  };
   ((low * low_weight + g * 587 + high * high_weight) / 1000).min(255)
 }
 

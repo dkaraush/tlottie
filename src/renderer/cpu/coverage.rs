@@ -257,7 +257,7 @@ pub(super) const COV_CACHE_BUDGET: usize = 3 << 20;
 /// loop's worth of small ones. 256KB admits sticker-size (320px) gradient
 /// source planes (measured: the 64KB cap left TableFontEmoji@320 recomputing
 /// its gradients every frame while @64 flew).
-pub(super) const COV_ENTRY_MAX: usize = 256 << 10;
+pub(crate) const COV_ENTRY_MAX: usize = 256 << 10;
 /// Big gradient source planes are allowed up to this size (a 720×720 src
 /// plane is 2MB) but live in the dedicated [`CovCache::src_bytes`] pool, so
 /// they never count toward or evict the coverage budget.

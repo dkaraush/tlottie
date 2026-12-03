@@ -303,9 +303,9 @@ impl Canvas<'_> {
     let raster = self.raster.as_mut().expect("fresh fill requires dense rasterizer");
     raster.reset();
     raster.fill_contours_translated(contours, translation.x, translation.y);
-    let capture = cache.capture_enabled();
+    let (row_cap, data_cap) = if cache.capture_enabled() { raster.capture_capacities() } else { (0, 0) };
+    let capture = cache.capture_enabled() && row_cap.saturating_mul(12).saturating_add(data_cap) <= COV_ENTRY_MAX;
     let mut entry = if capture && w.saturating_mul(self.h) <= 160 * 160 {
-      let (row_cap, data_cap) = raster.capture_capacities();
       CovEntry {
         rows: Vec::with_capacity(row_cap),
         data: PlaneData::Cov(Vec::with_capacity(data_cap)),

@@ -126,12 +126,12 @@ impl Default for Limits {
       max_round_corners_per_layer: 8,
       max_trims_per_layer: 360,
       max_dashed_piece_estimate_per_group: 6_105,
-      max_repeater_product_per_group: 4096,
+      max_repeater_product_per_group: 256,
       max_assets: 256,
       max_dimension: 8192,
       max_render_points: 3_620_695,
       max_render_dash_bytes: 15_825_600,
-      max_render_pixels: 64 * 1024 * 1024,
+      max_render_pixels: 16 * 1024 * 1024, // >3x measured 64px fixture peak (~5.46M); scales with output area.
       max_render_bytes: 116_121_600, // 4x measured 720px peak; scales with output area.
     }
   }

@@ -90,7 +90,14 @@ pub unsafe extern "C" fn tlottie_new_with_options(
   let Some(fitz_modifier) = FitzModifier::from_u32(fitz_modifier) else {
     return core::ptr::null_mut();
   };
-  if replacements_len != 0 && replacements_ptr.is_null() {
+  if json_len > isize::MAX as usize {
+    return core::ptr::null_mut();
+  }
+  if replacements_len != 0
+    && (replacements_ptr.is_null()
+      || !replacements_ptr.is_aligned()
+      || replacements_len.checked_mul(core::mem::size_of::<WasmLayerColorReplacement>()).is_none_or(|b| b > isize::MAX as usize))
+  {
     return core::ptr::null_mut();
   }
   // SAFETY: caller contract — the range is a live allocation.
@@ -100,9 +107,12 @@ pub unsafe extern "C" fn tlottie_new_with_options(
   } else {
     unsafe { core::slice::from_raw_parts(replacements_ptr, replacements_len) }
   };
-  let mut layer_color_replacements = Vec::with_capacity(raw_replacements.len());
+  let mut layer_color_replacements = Vec::new();
+  if layer_color_replacements.try_reserve_exact(raw_replacements.len()).is_err() {
+    return core::ptr::null_mut();
+  }
   for replacement in raw_replacements {
-    if replacement.layer_name_prefix_len != 0 && replacement.layer_name_prefix.is_null() {
+    if replacement.layer_name_prefix_len != 0 && (replacement.layer_name_prefix.is_null() || replacement.layer_name_prefix_len > isize::MAX as usize) {
       return core::ptr::null_mut();
     }
     let bytes = if replacement.layer_name_prefix_len == 0 {
@@ -205,13 +215,16 @@ pub unsafe extern "C" fn tlottie_render_with_options(inst: *mut Instance, frame:
   if !curve_tolerance.is_finite() || curve_tolerance <= 0.0 {
     return core::ptr::null_mut();
   }
-  let Some(px) = (width as usize).checked_mul(height as usize) else {
+  let Ok(px) = crate::renderer::frame::budget::canvas_size(width, height) else {
     return core::ptr::null_mut();
   };
   // Resize-only: render() fully overwrites all px pixels, so re-zeroing
   // an already-sized buffer is pure memset waste (profiled ~1MB/frame).
   if inst.premultiplied_rgba.len() != px {
     inst.premultiplied_rgba.clear();
+    if inst.premultiplied_rgba.try_reserve_exact(px).is_err() {
+      return core::ptr::null_mut();
+    }
     inst.premultiplied_rgba.resize(px, 0);
   }
   if inst
@@ -238,6 +251,9 @@ pub unsafe extern "C" fn tlottie_render_with_options(inst: *mut Instance, frame:
   // byte of the RGBA buffer.
   if inst.rgba.len() != bytes {
     inst.rgba.clear();
+    if inst.rgba.try_reserve_exact(bytes).is_err() {
+      return core::ptr::null_mut();
+    }
     inst.rgba.resize(bytes, 0);
   }
   crate::pixel::premultiplied_rgba_to_straight_slice(&inst.premultiplied_rgba, &mut inst.rgba);
@@ -284,6 +300,10 @@ pub unsafe extern "C" fn tlottie_render_alpha8_color_with_options(inst: *mut Ins
     return core::ptr::null();
   };
   if inst.rgba.len() != bytes {
+    inst.rgba.clear();
+    if inst.rgba.try_reserve_exact(bytes).is_err() {
+      return core::ptr::null();
+    }
     inst.rgba.resize(bytes, 0);
   }
   crate::pixel::alpha8_to_rgba_slice(&inst.alpha8, &mut inst.rgba, color);
@@ -294,8 +314,10 @@ fn render_alpha8(inst: &mut Instance, frame: f32, width: u32, height: u32, antia
   if !curve_tolerance.is_finite() || curve_tolerance <= 0.0 {
     return None;
   }
-  let px = (width as usize).checked_mul(height as usize)?;
+  let px = crate::renderer::frame::budget::canvas_size(width, height).ok()?;
   if inst.alpha8.len() != px {
+    inst.alpha8.clear();
+    inst.alpha8.try_reserve_exact(px).ok()?;
     inst.alpha8.resize(px, 0);
   }
   if inst

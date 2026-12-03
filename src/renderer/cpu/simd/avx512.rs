@@ -350,13 +350,17 @@ fn lut_indices(t: __m512, valid: u16, scale: __m512) -> __m512i {
 #[inline]
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512dq,avx512vl")]
 fn lut_gather(lut: &[u32], idx: __m512i) -> __m512i {
-  let sentinel = _mm512_cmpeq_epi32_mask(idx, _mm512_set1_epi32(-1));
-  let guard = 0xFFFF ^ sentinel;
-  // SAFETY: guard clears every sentinel lane; valid lanes are < lut.len() by
-  // construction of `lut_indices`.
+  if lut.is_empty() {
+    return _mm512_setzero_si512();
+  }
+  let max_idx = _mm512_set1_epi32((lut.len() - 1).min(i32::MAX as usize) as i32);
+  let clamped = _mm512_min_epi32(idx, max_idx);
+  let guard = _mm512_cmpge_epi32_mask(clamped, _mm512_setzero_si512());
+  // SAFETY: `lut` is non-empty, `guard` clears every negative/sentinel lane,
+  // and `clamped <= lut.len() - 1`, so all unmasked lanes are in bounds.
   #[allow(unsafe_code)]
   unsafe {
-    _mm512_mask_i32gather_epi32::<4>(_mm512_setzero_si512(), guard, idx, lut.as_ptr().cast())
+    _mm512_mask_i32gather_epi32::<4>(_mm512_setzero_si512(), guard, clamped, lut.as_ptr().cast())
   }
 }
 

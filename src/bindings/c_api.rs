@@ -73,10 +73,21 @@ pub unsafe extern "C" fn tlottie_new_with_options(
   let Some(channel_order) = ChannelOrder::from_u32(channel_order) else {
     return core::ptr::null_mut();
   };
-  if replacements_len != 0 && replacements_ptr.is_null() {
+  if json_len > isize::MAX as usize {
     return core::ptr::null_mut();
   }
-  if color_replacements_len != 0 && color_replacements_ptr.is_null() {
+  if replacements_len != 0
+    && (replacements_ptr.is_null()
+      || !replacements_ptr.is_aligned()
+      || replacements_len.checked_mul(core::mem::size_of::<TLottieLayerColorReplacement>()).is_none_or(|b| b > isize::MAX as usize))
+  {
+    return core::ptr::null_mut();
+  }
+  if color_replacements_len != 0
+    && (color_replacements_ptr.is_null()
+      || !color_replacements_ptr.is_aligned()
+      || color_replacements_len.checked_mul(core::mem::size_of::<TLottieColorReplacement>()).is_none_or(|b| b > isize::MAX as usize))
+  {
     return core::ptr::null_mut();
   }
   let json = unsafe { core::slice::from_raw_parts(json_ptr, json_len) };
@@ -85,9 +96,12 @@ pub unsafe extern "C" fn tlottie_new_with_options(
   } else {
     unsafe { core::slice::from_raw_parts(replacements_ptr, replacements_len) }
   };
-  let mut layer_color_replacements = Vec::with_capacity(raw_replacements.len());
+  let mut layer_color_replacements = Vec::new();
+  if layer_color_replacements.try_reserve_exact(raw_replacements.len()).is_err() {
+    return core::ptr::null_mut();
+  }
   for replacement in raw_replacements {
-    if replacement.layer_name_prefix_len != 0 && replacement.layer_name_prefix.is_null() {
+    if replacement.layer_name_prefix_len != 0 && (replacement.layer_name_prefix.is_null() || replacement.layer_name_prefix_len > isize::MAX as usize) {
       return core::ptr::null_mut();
     }
     let bytes = if replacement.layer_name_prefix_len == 0 {
@@ -108,13 +122,16 @@ pub unsafe extern "C" fn tlottie_new_with_options(
   } else {
     unsafe { core::slice::from_raw_parts(color_replacements_ptr, color_replacements_len) }
   };
-  let source_color_replacements = raw_color_replacements
-    .iter()
-    .map(|replacement| SourceColorReplacement {
+  let mut source_color_replacements = Vec::new();
+  if source_color_replacements.try_reserve_exact(raw_color_replacements.len()).is_err() {
+    return core::ptr::null_mut();
+  }
+  for replacement in raw_color_replacements {
+    source_color_replacements.push(SourceColorReplacement {
       source_color: replacement.source_color,
       target_color: replacement.target_color,
-    })
-    .collect();
+    });
+  }
   let options = ParseOptions {
     fitz_modifier,
     layer_color_replacements,
@@ -219,13 +236,13 @@ pub unsafe extern "C" fn tlottie_render_with_options(
   let Some(anim) = (unsafe { anim.as_mut() }) else {
     return -1;
   };
-  if out.is_null() || !curve_tolerance.is_finite() || curve_tolerance <= 0.0 {
+  if out.is_null() || !out.is_aligned() || !curve_tolerance.is_finite() || curve_tolerance <= 0.0 {
     return -1;
   }
   let Some(px) = (width as usize).checked_mul(height as usize) else {
     return -2;
   };
-  if out_len < px {
+  if out_len < px || px.checked_mul(core::mem::size_of::<u32>()).is_none_or(|b| b > isize::MAX as usize) {
     return -2;
   }
   let pixels = unsafe { core::slice::from_raw_parts_mut(out, px) };
@@ -276,13 +293,13 @@ pub unsafe extern "C" fn tlottie_render_alpha8_with_options(
   let Some(anim) = (unsafe { anim.as_mut() }) else {
     return -1;
   };
-  if out.is_null() || !curve_tolerance.is_finite() || curve_tolerance <= 0.0 {
+  if out.is_null() || !out.is_aligned() || !curve_tolerance.is_finite() || curve_tolerance <= 0.0 {
     return -1;
   }
   let Some(px) = (width as usize).checked_mul(height as usize) else {
     return -2;
   };
-  if out_len < px {
+  if out_len < px || px.checked_mul(core::mem::size_of::<u32>()).is_none_or(|b| b > isize::MAX as usize) {
     return -2;
   }
   let alpha = unsafe { core::slice::from_raw_parts_mut(out, px) };

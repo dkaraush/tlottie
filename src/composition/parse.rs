@@ -179,7 +179,11 @@ fn for_each_element<'a>(c: &mut Cursor<'a>, mut f: impl FnMut(&mut Cursor<'a>) -
 // ---------------------------------------------------------------------------
 
 fn parse_f32(c: &mut Cursor<'_>) -> Result<f32> {
-  Ok(c.parse_f64()? as f32)
+  let value = c.parse_f64()? as f32;
+  if limits_check() && !value.is_finite() {
+    return Err(json_err(c, JsonErrorKind::BadNumber));
+  }
+  Ok(value)
 }
 
 /// Number, or array whose first element is a number (`[12.5]`), as scalars
@@ -599,6 +603,7 @@ struct ShapeCounts {
   focal_radial_gradients: usize,
   round_corners: usize,
   trims: usize,
+  repeater_copies: usize,
 }
 
 /// Per-group state lives on a heap stack, so accepted group depth does not
@@ -612,6 +617,8 @@ struct ShapeList {
   dashed_source_len: f32,
   dashed_piece_estimate: usize,
   repeater_product: usize,
+  child_repeater_product: usize,
+  max_repeater_product: usize,
   source_items: usize,
   first: bool,
 }
@@ -627,6 +634,8 @@ impl Default for ShapeList {
       dashed_source_len: 0.0,
       dashed_piece_estimate: 0,
       repeater_product: 1,
+      child_repeater_product: 1,
+      max_repeater_product: 1,
       source_items: 0,
       first: true,
     }
@@ -664,8 +673,13 @@ impl ShapeList {
       }
     }
     if let Some(copies) = repeater_copies(&s) {
+      let prev = self.child_repeater_product.saturating_mul(self.repeater_product);
       self.repeater_product = self.repeater_product.saturating_mul(copies.max(1));
-      if limits_check() && self.repeater_product > limits.max_repeater_product_per_group {
+      let effective = self.child_repeater_product.saturating_mul(self.repeater_product);
+      self.max_repeater_product = self.max_repeater_product.max(effective);
+      let added = if prev <= 1 { effective } else { effective.saturating_sub(prev) };
+      count.repeater_copies = count.repeater_copies.saturating_add(added);
+      if limits_check() && (self.max_repeater_product > limits.max_repeater_product_per_group || count.repeater_copies > limits.max_repeater_product_per_group) {
         return Err(Error::LimitExceeded(Limit::RepeaterProductPerGroup));
       }
     }
@@ -734,6 +748,7 @@ fn parse_shape_list(c: &mut Cursor<'_>, limits: &Limits, depth: usize, count: &m
       let Some((cursor, parent)) = parents.pop() else {
         return Ok((list.shapes, list.transform));
       };
+      let child_repeater_product = list.max_repeater_product;
       let group = Shape::Group(c.alloc_box(Group {
         transform: list.transform.unwrap_or_else(Transform::identity),
         shapes: list.shapes,
@@ -761,6 +776,14 @@ fn parse_shape_list(c: &mut Cursor<'_>, limits: &Limits, depth: usize, count: &m
         }
       }
       list = parent;
+      if child_repeater_product > 1 {
+        list.child_repeater_product = if list.child_repeater_product <= 1 {
+          child_repeater_product
+        } else {
+          list.child_repeater_product.saturating_add(child_repeater_product)
+        };
+      }
+      list.max_repeater_product = list.max_repeater_product.max(child_repeater_product);
       list.push(group, c, limits, count)?;
       continue;
     }
@@ -1545,6 +1568,7 @@ fn parse_layer(
   total_masks: &mut usize,
   total_painted_shape_layers: &mut usize,
   total_solid_layers: &mut usize,
+  total_repeater_copies: &mut usize,
 ) -> Result<Layer> {
   let mut ty = 255u8;
   let mut index = 0i32;
@@ -1663,6 +1687,10 @@ fn parse_layer(
           let mut count = ShapeCounts::default();
           let (list, _) = parse_shape_list(c, limits, 0, &mut count)?;
           paint_count = count.paints;
+          *total_repeater_copies = total_repeater_copies.saturating_add(count.repeater_copies);
+          if limits_check() && *total_repeater_copies > limits.max_repeater_product_per_group {
+            return Err(Error::LimitExceeded(Limit::RepeaterProductPerGroup));
+          }
           parsed_shapes = Some(list);
           shapes_pos = None;
         } else {
@@ -1686,6 +1714,10 @@ fn parse_layer(
       let mut count = ShapeCounts::default();
       let (list, _) = parse_shape_list(&mut c.fork_at(pos), limits, 0, &mut count)?;
       paint_count = count.paints;
+      *total_repeater_copies = total_repeater_copies.saturating_add(count.repeater_copies);
+      if limits_check() && *total_repeater_copies > limits.max_repeater_product_per_group {
+        return Err(Error::LimitExceeded(Limit::RepeaterProductPerGroup));
+      }
       shapes = list;
     }
   }
@@ -2093,7 +2125,7 @@ fn validate_layer_parent_chains(layers: &[Layer], limits: &Limits) -> Result<()>
 
   let mut total_depth = 0usize;
   for slot in 0..layers.len() {
-    total_depth = total_depth.saturating_add(parent_chain_depth(slot, layers, &lookup, &mut depths, &mut visiting, limits)?);
+    total_depth = total_depth.saturating_add(parent_chain_depth(slot, layers, &lookup, &mut depths, &mut visiting, limits, 0)?);
     if limits_check() && total_depth > limits.max_parent_chain_total_depth {
       return Err(Error::LimitExceeded(Limit::ParentChainTotalDepth));
     }
@@ -2129,17 +2161,28 @@ impl<'a> ParentLookup<'a> {
   }
 }
 
-fn parent_chain_depth(slot: usize, layers: &[Layer], lookup: &ParentLookup<'_>, depths: &mut [Option<usize>], visiting: &mut [bool], limits: &Limits) -> Result<usize> {
+fn parent_chain_depth(
+  slot: usize,
+  layers: &[Layer],
+  lookup: &ParentLookup<'_>,
+  depths: &mut [Option<usize>],
+  visiting: &mut [bool],
+  limits: &Limits,
+  current_depth: usize,
+) -> Result<usize> {
   if let Some(depth) = depths[slot] {
+    if current_depth.saturating_add(depth) > limits.max_parent_chain_depth {
+      return Err(Error::LimitExceeded(Limit::ParentChainDepth));
+    }
     return Ok(depth);
   }
-  if visiting[slot] {
+  if visiting[slot] || current_depth > limits.max_parent_chain_depth {
     return Err(Error::LimitExceeded(Limit::ParentChainDepth));
   }
 
   visiting[slot] = true;
   let depth = match layers[slot].parent.and_then(|parent| lookup.first_layer_with_index(parent)) {
-    Some(parent) => parent_chain_depth(parent, layers, lookup, depths, visiting, limits)?.saturating_add(1),
+    Some(parent) => parent_chain_depth(parent, layers, lookup, depths, visiting, limits, current_depth.saturating_add(1))?.saturating_add(1),
     None => 0,
   };
   visiting[slot] = false;
@@ -2159,6 +2202,7 @@ fn parse_layer_list(
   total_masks: &mut usize,
   total_painted_shape_layers: &mut usize,
   total_solid_layers: &mut usize,
+  total_repeater_copies: &mut usize,
 ) -> Result<Vec<Layer>> {
   let mut layers = Vec::new();
   for_each_element(c, |c| {
@@ -2168,7 +2212,7 @@ fn parse_layer_list(
       return Err(Error::LimitExceeded(Limit::Layers));
     }
     c.reserve(&mut layers, 1)?;
-    layers.push(parse_layer(c, limits, replacements, total_masks, total_painted_shape_layers, total_solid_layers)?);
+    layers.push(parse_layer(c, limits, replacements, total_masks, total_painted_shape_layers, total_solid_layers, total_repeater_copies)?);
     Ok(())
   })?;
   validate_layer_parent_chains(&layers, limits)?;
@@ -2291,6 +2335,7 @@ fn parse_asset(
   total_masks: &mut usize,
   total_painted_shape_layers: &mut usize,
   total_solid_layers: &mut usize,
+  total_repeater_copies: &mut usize,
 ) -> Result<Option<Asset>> {
   let mut id = String::new();
   let mut layers = Vec::new();
@@ -2302,7 +2347,7 @@ fn parse_asset(
       }
       b"layers" => {
         has_layers = true;
-        layers = parse_layer_list(c, limits, replacements, total_layers, total_masks, total_painted_shape_layers, total_solid_layers)?;
+        layers = parse_layer_list(c, limits, replacements, total_layers, total_masks, total_painted_shape_layers, total_solid_layers, total_repeater_copies)?;
       }
       _ => { c.skip_value()? },
   })?;
@@ -2334,6 +2379,7 @@ pub(crate) fn parse_composition(bytes: &[u8], limits: &Limits, options: &ParseOp
   let mut total_masks = 0usize;
   let mut total_painted_shape_layers = 0usize;
   let mut total_solid_layers = 0usize;
+  let mut total_repeater_copies = 0usize;
   let mut fitz_entries = Vec::new();
 
   parse_object_once!(&mut c, |c, key| {
@@ -2343,14 +2389,14 @@ pub(crate) fn parse_composition(bytes: &[u8], limits: &Limits, options: &ParseOp
       b"ip" => { in_point = Some(c.parse_f64()?); },
       b"op" => { out_point = Some(c.parse_f64()?); },
       b"layers" => {
-        layers = parse_layer_list(c, limits, &options.layer_color_replacements, &mut total_layers, &mut total_masks, &mut total_painted_shape_layers, &mut total_solid_layers)?;
+        layers = parse_layer_list(c, limits, &options.layer_color_replacements, &mut total_layers, &mut total_masks, &mut total_painted_shape_layers, &mut total_solid_layers, &mut total_repeater_copies)?;
       }
       b"assets" => {
         for_each_element(c, |c| {
           if limits_check() && assets.len() >= limits.max_assets {
             return Err(Error::LimitExceeded(Limit::Assets));
           }
-          if let Some(asset) = parse_asset(c, limits, &options.layer_color_replacements, &mut total_layers, &mut total_masks, &mut total_painted_shape_layers, &mut total_solid_layers)? {
+          if let Some(asset) = parse_asset(c, limits, &options.layer_color_replacements, &mut total_layers, &mut total_masks, &mut total_painted_shape_layers, &mut total_solid_layers, &mut total_repeater_copies)? {
             c.reserve(&mut assets, 1)?;
             assets.push(asset);
           }
@@ -2389,7 +2435,7 @@ pub(crate) fn parse_composition(bytes: &[u8], limits: &Limits, options: &ParseOp
   if !(f64::EPSILON..=1000.0).contains(&frame_rate) {
     return Err(missing("frame rate out of range"));
   }
-  if !out_point.is_finite() || !in_point.is_finite() || out_point <= in_point {
+  if !out_point.is_finite() || !in_point.is_finite() || !(out_point as f32).is_finite() || !(in_point as f32).is_finite() || out_point <= in_point {
     return Err(missing("out point must be greater than in point"));
   }
   resolve_asset_references(&mut layers, &mut assets);

@@ -12,7 +12,7 @@ pub(super) struct Accumulator {
 
 enum Storage {
   Heap(Vec<f32>),
-  #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "freebsd"))]
+  #[cfg(all(target_pointer_width = "64", any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "freebsd")))]
   Mapped {
     ptr: core::ptr::NonNull<f32>,
     len: usize,
@@ -29,7 +29,7 @@ impl Accumulator {
   pub(super) fn len(&self) -> usize {
     match &self.storage {
       Storage::Heap(values) => values.len(),
-      #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "freebsd"))]
+      #[cfg(all(target_pointer_width = "64", any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "freebsd")))]
       Storage::Mapped { len, .. } => *len,
     }
   }
@@ -38,7 +38,7 @@ impl Accumulator {
     if self.len() >= len {
       return;
     }
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    #[cfg(all(target_pointer_width = "64", any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "freebsd")))]
     if len.saturating_mul(core::mem::size_of::<f32>()) >= MAP_THRESHOLD {
       if let Some(storage) = map_zeroed(len) {
         self.storage = storage;
@@ -51,7 +51,7 @@ impl Accumulator {
   pub(super) fn get_mut(&mut self, range: Range<usize>) -> Option<&mut [f32]> {
     match &mut self.storage {
       Storage::Heap(values) => values.get_mut(range),
-      #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "freebsd"))]
+      #[cfg(all(target_pointer_width = "64", any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "freebsd")))]
       Storage::Mapped { ptr, len } => {
         // SAFETY: mapped storage owns a writable region of `len` f32s until
         // Drop; the returned slice is tied to this exclusive borrow.
@@ -61,7 +61,7 @@ impl Accumulator {
   }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "freebsd"))]
+#[cfg(all(target_pointer_width = "64", any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "freebsd")))]
 fn map_zeroed(len: usize) -> Option<Storage> {
   use core::ffi::c_void;
 
@@ -78,6 +78,9 @@ fn map_zeroed(len: usize) -> Option<Storage> {
   const MAP_ANONYMOUS: i32 = 0x20;
 
   let bytes = len.checked_mul(core::mem::size_of::<f32>())?;
+  if bytes > isize::MAX as usize {
+    return None;
+  }
   // SAFETY: anonymous private mapping, no file descriptor, writable bytes.
   let raw = unsafe { mmap(core::ptr::null_mut(), bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
   if raw as isize == -1 {
@@ -88,7 +91,7 @@ fn map_zeroed(len: usize) -> Option<Storage> {
 
 impl Drop for Storage {
   fn drop(&mut self) {
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    #[cfg(all(target_pointer_width = "64", any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "freebsd")))]
     if let Storage::Mapped { ptr, len } = self {
       use core::ffi::c_void;
       unsafe extern "C" {

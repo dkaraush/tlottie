@@ -139,7 +139,8 @@ impl<'a> Alpha8Renderer<'a> {
 
     let mut raster = self.state.take_raster(width, self.height);
     raster.fill_contours_translated(geometry.raw_contours(), translation.x, translation.y);
-    let capture = self.state.cov_cache.capture_enabled();
+    let (row_cap, data_cap) = if self.state.cov_cache.capture_enabled() { raster.capture_capacities() } else { (0, 0) };
+    let capture = self.state.cov_cache.capture_enabled() && row_cap.saturating_mul(12).saturating_add(data_cap) <= super::executor::COV_ENTRY_MAX;
     let mut entry = CovEntry::default();
     let (gradient_row, gradient_alpha) = (&mut self.gradient_row, &mut self.gradient_alpha);
     let mut dirty_rows = self.surface_rows.last_mut().map(Vec::as_mut_slice);
