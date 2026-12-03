@@ -96,7 +96,7 @@ pub unsafe extern "C" fn tlottie_new_with_options(
   if replacements_len != 0
     && (replacements_ptr.is_null()
       || !replacements_ptr.is_aligned()
-      || replacements_len.checked_mul(core::mem::size_of::<WasmLayerColorReplacement>()).is_none_or(|b| b > isize::MAX as usize))
+      || replacements_len.checked_mul(core::mem::size_of::<LayerColorReplacementAbi>()).is_none_or(|b| b > isize::MAX as usize))
   {
     return core::ptr::null_mut();
   }
