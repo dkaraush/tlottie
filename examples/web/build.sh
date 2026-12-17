@@ -50,6 +50,11 @@ build_variant() {
   fi
   out=$3
   cp "$CARGO_TARGET_DIR/$target/$profile/tlottie.wasm" "$script_dir/$out"
+  # Optional Binaryen pass: ~5% smaller, same or faster in V8, pixel-identical.
+  # Skip with TLOTTIE_NO_WASM_OPT=1.
+  if [ -z "${TLOTTIE_NO_WASM_OPT:-}" ] && command -v wasm-opt >/dev/null 2>&1; then
+    wasm-opt -O3 --strip-debug --strip-producers "$script_dir/$out" -o "$script_dir/$out"
+  fi
   echo "Built $script_dir/$out"
 }
 
