@@ -64,12 +64,39 @@ pub(crate) const MAX_GROUP_DEPTH: usize = 65;
 // Object / array walking helpers
 // ---------------------------------------------------------------------------
 
+#[cold]
+#[inline(never)]
 fn invalid(c: &Cursor<'_>, what: &'static str) -> Error {
   Error::InvalidLottie { offset: c.pos(), what }
 }
 
+#[cold]
+#[inline(never)]
 fn json_err(c: &Cursor<'_>, kind: JsonErrorKind) -> Error {
   Error::Json { offset: c.pos(), kind }
+}
+
+#[cold]
+#[inline(never)]
+fn unexpected_byte_or_eof(c: &Cursor<'_>, b: Option<u8>) -> Error {
+  match b {
+    Some(b) => json_err(c, JsonErrorKind::UnexpectedByte(b)),
+    None => json_err(c, JsonErrorKind::UnexpectedEof),
+  }
+}
+
+#[cold]
+#[inline(never)]
+fn skip_array_tail(c: &mut Cursor<'_>) -> Result<()> {
+  loop {
+    c.skip_value()?;
+    c.skip_ws();
+    match c.bump() {
+      Some(b',') => {}
+      Some(b']') => return Ok(()),
+      other => return Err(unexpected_byte_or_eof(c, other)),
+    }
+  }
 }
 
 /// Iterates fields of a JSON object. The callback must consume each value
@@ -83,31 +110,15 @@ fn for_each_field<'a>(c: &mut Cursor<'a>, mut f: impl FnMut(&mut Cursor<'a>, &'a
 }
 
 /// A true callback result suspends the object before consuming its value.
+#[inline]
 fn for_each_field_until<'a>(c: &mut Cursor<'a>, mut f: impl FnMut(&mut Cursor<'a>, &'a [u8]) -> Result<bool>) -> Result<bool> {
-  c.skip_ws();
-  c.expect(b'{')?;
-  c.skip_ws();
-  if c.peek() == Some(b'}') {
-    c.bump();
-    return Ok(false);
-  }
-  loop {
-    c.skip_ws();
-    let key = c.read_string_bytes()?;
-    c.skip_ws();
-    c.expect(b':')?;
-    c.skip_ws();
+  let mut first = true;
+  while let Some(key) = c.next_object_key(&mut first)? {
     if f(c, key)? {
       return Ok(true);
     }
-    c.skip_ws();
-    match c.bump() {
-      Some(b',') => {}
-      Some(b'}') => return Ok(false),
-      Some(b) => return Err(json_err(c, JsonErrorKind::UnexpectedByte(b))),
-      None => return Err(json_err(c, JsonErrorKind::UnexpectedEof)),
-    }
   }
+  Ok(false)
 }
 
 #[derive(Default)]
@@ -153,32 +164,22 @@ macro_rules! parse_object_once {
 }
 
 /// Iterates elements of a JSON array. The callback must consume each element.
+#[inline]
 fn for_each_element<'a>(c: &mut Cursor<'a>, mut f: impl FnMut(&mut Cursor<'a>) -> Result<()>) -> Result<()> {
-  c.skip_ws();
-  c.expect(b'[')?;
-  c.skip_ws();
-  if c.peek() == Some(b']') {
-    c.bump();
-    return Ok(());
-  }
-  loop {
-    c.skip_ws();
+  let mut first = true;
+  while c.next_array_elem(&mut first)? {
     f(c)?;
-    c.skip_ws();
-    match c.bump() {
-      Some(b',') => {}
-      Some(b']') => return Ok(()),
-      Some(b) => return Err(json_err(c, JsonErrorKind::UnexpectedByte(b))),
-      None => return Err(json_err(c, JsonErrorKind::UnexpectedEof)),
-    }
   }
+  Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Scalar value parsers
 // ---------------------------------------------------------------------------
 
-fn parse_f32(c: &mut Cursor<'_>) -> Result<f32> {
+#[cold]
+#[inline(never)]
+fn parse_f32_slow(c: &mut Cursor<'_>) -> Result<f32> {
   let value = c.parse_f64()? as f32;
   if limits_check() && !value.is_finite() {
     return Err(json_err(c, JsonErrorKind::BadNumber));
@@ -186,70 +187,133 @@ fn parse_f32(c: &mut Cursor<'_>) -> Result<f32> {
   Ok(value)
 }
 
-/// Number, or array whose first element is a number (`[12.5]`), as scalars
-/// appear both ways in Lottie.
-fn parse_scalar(c: &mut Cursor<'_>) -> Result<f32> {
+#[inline(never)]
+fn parse_f32(c: &mut Cursor<'_>) -> Result<f32> {
+  if let Some(value) = c.parse_f32_fast() {
+    return Ok(value);
+  }
+  parse_f32_slow(c)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_scalar_array(c: &mut Cursor<'_>) -> Result<f32> {
+  c.bump();
   c.skip_ws();
-  if c.peek() == Some(b'[') {
-    let mut value: Option<f32> = None;
-    for_each_element(c, |c| {
-      if value.is_none() {
-        value = Some(parse_f32(c)?);
-      } else {
-        // Extra scalar-array components are ignored by the model; validate
-        // them as JSON without paying number parsing costs for huge tails.
-        c.skip_value()?;
-      }
-      Ok(())
-    })?;
-    value.ok_or_else(|| invalid(c, "empty scalar array"))
-  } else {
-    parse_f32(c)
+  if c.consume_if(b']') {
+    return Err(invalid(c, "empty scalar array"));
+  }
+  let value = parse_f32(c)?;
+  c.skip_ws();
+  match c.bump() {
+    Some(b']') => Ok(value),
+    Some(b',') => {
+      // Extra scalar-array components are ignored by the model; validate
+      // them as JSON without paying number parsing costs for huge tails.
+      skip_array_tail(c)?;
+      Ok(value)
+    }
+    other => Err(unexpected_byte_or_eof(c, other)),
   }
 }
 
-/// `[x, y, ...]` (extra components ignored).
-fn parse_vec2(c: &mut Cursor<'_>) -> Result<Vec2> {
-  parse_vec2_with_empty(c, false)
+/// Number, or array whose first element is a number (`[12.5]`), as scalars
+/// appear both ways in Lottie.
+#[inline]
+fn parse_scalar(c: &mut Cursor<'_>) -> Result<f32> {
+  c.skip_ws();
+  if let Some(value) = c.parse_f32_fast() {
+    return Ok(value);
+  }
+  if c.peek() == Some(b'[') {
+    return parse_scalar_array(c);
+  }
+  parse_f32_slow(c)
 }
 
-fn parse_vec2_with_empty(c: &mut Cursor<'_>, allow_empty: bool) -> Result<Vec2> {
-  let mut got: [Option<f32>; 2] = [None, None];
-  let mut i = 0usize;
-  for_each_element(c, |c| {
-    if let Some(slot) = got.get_mut(i) {
-      *slot = Some(parse_f32(c)?);
-    } else {
-      // Vec2 tails are ignored. `skip_value` still validates JSON structure
-      // but avoids str::parse on attacker-sized numeric arrays.
-      c.skip_value()?;
+/// `[x, y, ...]` (extra components ignored).
+#[inline(never)]
+fn parse_vec2(c: &mut Cursor<'_>) -> Result<Vec2> {
+  if let Some((x, y)) = c.parse_vec2_fast() {
+    return Ok(Vec2::new(x, y));
+  }
+  parse_vec2_slow(c, false)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_vec2_slow(c: &mut Cursor<'_>, allow_empty: bool) -> Result<Vec2> {
+  c.skip_ws();
+  c.expect(b'[')?;
+  c.skip_ws();
+  if c.consume_if(b']') {
+    return if allow_empty { Ok(Vec2::ZERO) } else { Err(invalid(c, "expected [x, y]")) };
+  }
+  let x = parse_f32(c)?;
+  c.skip_ws();
+  match c.bump() {
+    Some(b',') => {
+      c.skip_ws();
+      let y = parse_f32(c)?;
+      c.skip_ws();
+      match c.bump() {
+        Some(b']') => Ok(Vec2::new(x, y)),
+        Some(b',') => {
+          // Vec2 tails (e.g. 3D `[x, y, 0]`) are ignored. `skip_value` still
+          // validates JSON structure without str::parse on huge tails.
+          skip_array_tail(c)?;
+          Ok(Vec2::new(x, y))
+        }
+        other => Err(unexpected_byte_or_eof(c, other)),
+      }
     }
-    i += 1;
-    Ok(())
-  })?;
-  match got {
-    [Some(x), Some(y)] => Ok(Vec2::new(x, y)),
-    [Some(x), None] => Ok(Vec2::new(x, x)),
-    [None, None] if allow_empty => Ok(Vec2::ZERO),
-    _ => Err(invalid(c, "expected [x, y]")),
+    Some(b']') => Ok(Vec2::new(x, x)),
+    other => Err(unexpected_byte_or_eof(c, other)),
   }
 }
 
 /// `[r, g, b]` or `[r, g, b, a]`, components 0..=1 (255-scale tolerated).
+#[inline(never)]
 fn parse_color(c: &mut Cursor<'_>) -> Result<Color> {
-  let mut comps: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
-  let mut i = 0usize;
-  for_each_element(c, |c| {
-    if let Some(slot) = comps.get_mut(i) {
-      *slot = parse_f32(c)?;
-    } else {
-      c.skip_value()?;
-    }
-    i += 1;
-    Ok(())
-  })?;
-  if i < 3 {
+  c.skip_ws();
+  c.expect(b'[')?;
+  c.skip_ws();
+  if c.consume_if(b']') {
     return Err(invalid(c, "color needs at least 3 components"));
+  }
+  let r = parse_f32(c)?;
+  c.skip_ws();
+  match c.bump() {
+    Some(b',') => {}
+    Some(b']') => return Err(invalid(c, "color needs at least 3 components")),
+    other => return Err(unexpected_byte_or_eof(c, other)),
+  }
+  c.skip_ws();
+  let g = parse_f32(c)?;
+  c.skip_ws();
+  match c.bump() {
+    Some(b',') => {}
+    Some(b']') => return Err(invalid(c, "color needs at least 3 components")),
+    other => return Err(unexpected_byte_or_eof(c, other)),
+  }
+  c.skip_ws();
+  let b = parse_f32(c)?;
+  c.skip_ws();
+  match c.bump() {
+    Some(b']') => {}
+    Some(b',') => {
+      // 4th component (alpha) is validated as a number then discarded (matching
+      // rlottie getValue(LottieColor)); any further components are skipped.
+      c.skip_ws();
+      let _ = parse_f32(c)?;
+      c.skip_ws();
+      match c.bump() {
+        Some(b']') => {}
+        Some(b',') => skip_array_tail(c)?,
+        other => return Err(unexpected_byte_or_eof(c, other)),
+      }
+    }
+    other => return Err(unexpected_byte_or_eof(c, other)),
   }
   // rlottie takes components as-is (no 0..255 rescale heuristic — real
   // files carry rounding artifacts like 1.0001); clamp to the valid range.
@@ -257,26 +321,80 @@ fn parse_color(c: &mut Cursor<'_>) -> Result<Color> {
   // reads only rgb; paint alpha flows exclusively from the `o` property —
   // SunEmoji mouths carry a=0.52 that the reference never applies).
   Ok(Color {
-    r: comps[0].clamp(0.0, 1.0),
-    g: comps[1].clamp(0.0, 1.0),
-    b: comps[2].clamp(0.0, 1.0),
+    r: r.clamp(0.0, 1.0),
+    g: g.clamp(0.0, 1.0),
+    b: b.clamp(0.0, 1.0),
     a: 1.0,
   })
 }
 
 fn parse_f32_list(c: &mut Cursor<'_>, max_len: usize, limit: Limit) -> Result<FloatList> {
-  let mut out = Vec::new();
-  for_each_element(c, |c| {
-    if limits_check() && out.len() >= max_len {
+  c.skip_ws();
+  c.expect(b'[')?;
+  c.skip_ws();
+  if c.consume_if(b']') {
+    return Ok(FloatList(Vec::new()));
+  }
+  let check = limits_check();
+  // Fast stack-buffered path for <= 32 floats (most gradient stop arrays):
+  // single exact allocation with zero reallocs and zero power-of-2 slack.
+  let mut stack = [0.0f32; 32];
+  let mut stack_len = 0usize;
+  let mut out: Option<Vec<f32>> = None;
+  loop {
+    c.skip_ws();
+    let cur_len = match &out {
+      Some(v) => v.len(),
+      None => stack_len,
+    };
+    if check && cur_len >= max_len {
       return Err(Error::LimitExceeded(limit));
     }
-    c.reserve(&mut out, 1)?;
-    out.push(parse_f32(c)?);
-    Ok(())
-  })?;
-  Ok(FloatList(out))
+    let val = if let Some(v) = c.parse_f32_fast() {
+      v
+    } else {
+      parse_f32_slow(c)?
+    };
+    if let Some(v) = &mut out {
+      if v.len() == v.capacity() {
+        c.reserve(v, 1)?;
+      }
+      v.push(val);
+    } else if let Some(slot) = stack.get_mut(stack_len) {
+      *slot = val;
+      stack_len += 1;
+    } else {
+      let mut v = Vec::new();
+      c.reserve(&mut v, 64)?;
+      v.extend_from_slice(&stack);
+      v.push(val);
+      out = Some(v);
+    }
+    if c.consume_if(b',') {
+      continue;
+    }
+    if c.consume_if(b']') {
+      return Ok(FloatList(match out {
+        Some(v) => v,
+        None => c.alloc_vec_from_slice(stack.get(..stack_len).unwrap_or(&[]))?,
+      }));
+    }
+    c.skip_ws();
+    match c.bump() {
+      Some(b',') => {}
+      Some(b']') => {
+        return Ok(FloatList(match out {
+          Some(v) => v,
+          None => c.alloc_vec_from_slice(stack.get(..stack_len).unwrap_or(&[]))?,
+        }));
+      }
+      Some(b) => return Err(unexpected_byte_or_eof(c, Some(b))),
+      None => return Err(unexpected_byte_or_eof(c, None)),
+    }
+  }
 }
 
+#[inline(never)]
 fn parse_bool(c: &mut Cursor<'_>) -> Result<bool> {
   c.skip_ws();
   match c.peek() {
@@ -292,21 +410,88 @@ fn parse_bool(c: &mut Cursor<'_>) -> Result<bool> {
 }
 
 // rlottie treats empty tangent entries as zero-length handles (corners).
-fn parse_vec2_list(c: &mut Cursor<'_>, limits: &Limits, allow_empty: bool) -> Result<Vec<Vec2>> {
-  let mut out = Vec::new();
-  for_each_element(c, |c| {
-    if limits_check() && out.len() >= limits.max_path_points {
+fn parse_vec2_list_with_hint(c: &mut Cursor<'_>, limits: &Limits, allow_empty: bool, hint: usize) -> Result<Vec<Vec2>> {
+  c.skip_ws();
+  c.expect(b'[')?;
+  c.skip_ws();
+  if c.consume_if(b']') {
+    return Ok(Vec::new());
+  }
+  let check = limits_check();
+  let max_pts = limits.max_path_points;
+  let max_coord = limits.max_path_coordinate_abs;
+
+  // When a sibling array's length (`hint`) is already known, pre-reserve exact
+  // capacity directly; otherwise buffer up to 32 points on the stack (96.6% of
+  // real Lottie paths) so the final Vec is allocated once at exact length with
+  // zero reallocs and zero power-of-2 slack.
+  let mut stack = [Vec2::ZERO; 32];
+  let mut stack_len = 0usize;
+  let mut out: Option<Vec<Vec2>> = if hint > 0 {
+    let mut v = Vec::new();
+    let min_elem_bytes = if allow_empty { 3 } else { 4 };
+    let pre = hint.min(max_pts).min(c.remaining_len() / min_elem_bytes);
+    if pre > 0 {
+      c.allocate(pre.saturating_mul(core::mem::size_of::<Vec2>()))?;
+      v.try_reserve_exact(pre).map_err(|_| Error::LimitExceeded(Limit::ParseMemory))?;
+    }
+    Some(v)
+  } else {
+    None
+  };
+  loop {
+    let cur_len = match &out {
+      Some(v) => v.len(),
+      None => stack_len,
+    };
+    if check && cur_len >= max_pts {
       return Err(Error::LimitExceeded(Limit::PathPoints));
     }
-    let point = parse_vec2_with_empty(c, allow_empty)?;
-    if limits_check() && (point.x.abs() > limits.max_path_coordinate_abs || point.y.abs() > limits.max_path_coordinate_abs) {
+    let point = if let Some((x, y)) = c.parse_vec2_fast() {
+      Vec2::new(x, y)
+    } else {
+      parse_vec2_slow(c, allow_empty)?
+    };
+    if check && (point.x.abs() > max_coord || point.y.abs() > max_coord) {
       return Err(Error::LimitExceeded(Limit::PathCoordinate));
     }
-    c.reserve(&mut out, 1)?;
-    out.push(point);
-    Ok(())
-  })?;
-  Ok(out)
+    if let Some(v) = &mut out {
+      if v.len() == v.capacity() {
+        c.reserve(v, 1)?;
+      }
+      v.push(point);
+    } else if let Some(slot) = stack.get_mut(stack_len) {
+      *slot = point;
+      stack_len += 1;
+    } else {
+      let mut v = Vec::new();
+      c.reserve(&mut v, 64)?;
+      v.extend_from_slice(&stack);
+      v.push(point);
+      out = Some(v);
+    }
+    if c.consume_if(b',') {
+      continue;
+    }
+    if c.consume_if(b']') {
+      return match out {
+        Some(v) => Ok(v),
+        None => c.alloc_vec_from_slice(stack.get(..stack_len).unwrap_or(&[])),
+      };
+    }
+    c.skip_ws();
+    match c.bump() {
+      Some(b',') => c.skip_ws(),
+      Some(b']') => {
+        return match out {
+          Some(v) => Ok(v),
+          None => c.alloc_vec_from_slice(stack.get(..stack_len).unwrap_or(&[])),
+        };
+      }
+      Some(b) => return Err(unexpected_byte_or_eof(c, Some(b))),
+      None => return Err(unexpected_byte_or_eof(c, None)),
+    }
+  }
 }
 
 /// Path contour object, optionally array-wrapped for keyframe values.
@@ -330,9 +515,18 @@ fn parse_path_value(c: &mut Cursor<'_>, limits: &Limits) -> Result<PathData> {
 fn parse_path_object(c: &mut Cursor<'_>, limits: &Limits) -> Result<PathData> {
   let mut data = PathData::default();
   parse_object_once!(c, |c, key| {
-    b"v" => { data.vertices = parse_vec2_list(c, limits, false)?; },
-    b"i" => { data.in_tangents = parse_vec2_list(c, limits, true)?; },
-    b"o" => { data.out_tangents = parse_vec2_list(c, limits, true)?; },
+    b"v" => {
+      let hint = data.in_tangents.len().max(data.out_tangents.len());
+      data.vertices = parse_vec2_list_with_hint(c, limits, false, hint)?;
+    },
+    b"i" => {
+      let hint = data.vertices.len().max(data.out_tangents.len());
+      data.in_tangents = parse_vec2_list_with_hint(c, limits, true, hint)?;
+    },
+    b"o" => {
+      let hint = data.vertices.len().max(data.in_tangents.len());
+      data.out_tangents = parse_vec2_list_with_hint(c, limits, true, hint)?;
+    },
     b"c" => { data.closed = parse_bool(c)?; },
     _ => { c.skip_value()?; },
   })?;
@@ -340,12 +534,18 @@ fn parse_path_object(c: &mut Cursor<'_>, limits: &Limits) -> Result<PathData> {
   // Tolerate missing/short tangent arrays by padding with zeros (= corners).
   let missing_in = n.saturating_sub(data.in_tangents.len());
   let missing_out = n.saturating_sub(data.out_tangents.len());
-  c.reserve(&mut data.in_tangents, missing_in)?;
-  c.reserve(&mut data.out_tangents, missing_out)?;
-  data.in_tangents.resize(n, Vec2::ZERO);
-  data.out_tangents.resize(n, Vec2::ZERO);
-  data.in_tangents.truncate(n);
-  data.out_tangents.truncate(n);
+  if missing_in > 0 {
+    c.reserve(&mut data.in_tangents, missing_in)?;
+    data.in_tangents.resize(n, Vec2::ZERO);
+  } else if data.in_tangents.len() > n {
+    data.in_tangents.truncate(n);
+  }
+  if missing_out > 0 {
+    c.reserve(&mut data.out_tangents, missing_out)?;
+    data.out_tangents.resize(n, Vec2::ZERO);
+  } else if data.out_tangents.len() > n {
+    data.out_tangents.truncate(n);
+  }
   Ok(data)
 }
 
@@ -353,95 +553,203 @@ fn parse_path_object(c: &mut Cursor<'_>, limits: &Limits) -> Result<PathData> {
 // Properties (static or keyframed)
 // ---------------------------------------------------------------------------
 
+/// Named value parsers for `parse_property` (concrete function pointers avoid
+/// closure-per-callsite monomorphization).
+fn parse_scalar_val(c: &mut Cursor<'_>, _limits: &Limits) -> Result<f32> {
+  parse_scalar(c)
+}
+
+fn parse_vec2_val(c: &mut Cursor<'_>, _limits: &Limits) -> Result<Vec2> {
+  if let Some((x, y)) = c.parse_vec2_fast() {
+    return Ok(Vec2::new(x, y));
+  }
+  parse_vec2_slow(c, false)
+}
+
+fn parse_color_val(c: &mut Cursor<'_>, _limits: &Limits) -> Result<Color> {
+  parse_color(c)
+}
+
+fn parse_grad_stops_val(c: &mut Cursor<'_>, limits: &Limits) -> Result<FloatList> {
+  parse_f32_list(c, limits.max_gradient_stop_values, Limit::GradientStopValues)
+}
+
+struct KeyframeMeta {
+  t: f32,
+  easing: Easing,
+  spatial: Option<[f32; 4]>,
+}
+
+enum KfEvent {
+  Start,
+  End,
+  Finish(KeyframeMeta),
+}
+
 /// Parses a property object `{a, k, ...}`. Whether `k` is static or animated
 /// is decided by its own shape (array of objects = keyframes), not by `a`.
-fn parse_property<T: Lerp + PartialEq, F: Fn(&mut Cursor<'_>) -> Result<T> + Copy>(c: &mut Cursor<'_>, limits: &Limits, parse_val: F) -> Result<Property<T>> {
+///
+/// The hot static-property path stays direct (zero `dyn` dispatch) while the
+/// heavy animated-keyframe path delegates to non-generic `walk_keyframe_array`.
+#[inline(never)]
+fn parse_prop<T: Lerp + PartialEq, F: Fn(&mut Cursor<'_>, &Limits) -> Result<T> + Copy>(
+  c: &mut Cursor<'_>,
+  limits: &Limits,
+  parse_val: F,
+  parse_val_fn: fn(&mut Cursor<'_>, &Limits) -> Result<T>,
+) -> Result<Property<T>> {
+  c.skip_ws();
+  if c.consume_static_prop_prefix() {
+    let property = parse_prop_k(c, limits, parse_val, parse_val_fn)?;
+    if c.consume_if(b'}') {
+      return Ok(property);
+    }
+    while c.next_remaining_key()?.is_some() {
+      c.skip_value()?;
+    }
+    return Ok(property);
+  }
   let mut property: Option<Property<T>> = None;
   parse_object_once!(c, |c, key| {
-    b"k" => { property = Some(parse_property_k(c, limits, parse_val)?); },
+    b"k" => { property = Some(parse_prop_k(c, limits, parse_val, parse_val_fn)?); },
     _ => { c.skip_value()?; },
   })?;
   property.ok_or_else(|| invalid(c, "property missing k"))
 }
 
-fn parse_property_k<T: Lerp + PartialEq, F: Fn(&mut Cursor<'_>) -> Result<T> + Copy>(kc: &mut Cursor<'_>, limits: &Limits, parse_val: F) -> Result<Property<T>> {
+#[inline]
+fn parse_prop_k<T: Lerp + PartialEq, F: Fn(&mut Cursor<'_>, &Limits) -> Result<T> + Copy>(
+  kc: &mut Cursor<'_>,
+  limits: &Limits,
+  parse_val: F,
+  parse_val_fn: fn(&mut Cursor<'_>, &Limits) -> Result<T>,
+) -> Result<Property<T>> {
   kc.skip_ws();
-  if kc.peek() == Some(b'[') {
-    // Peek inside: array of objects → keyframes; anything else → static.
-    let mut probe = kc.fork_at(kc.pos() + 1);
-    probe.skip_ws();
-    if probe.peek() == Some(b'{') {
-      let property = parse_keyframes(kc, limits, parse_val)?;
-      if matches!(property, Property::Animated(_)) {
-        kc.mark_animated_property();
-      }
-      return Ok(property);
+  if kc.peek() == Some(b'[') && kc.peek_after_ws(1) == Some(b'{') {
+    let property = parse_keyframes_fn(kc, limits, parse_val_fn)?;
+    if matches!(property, Property::Animated(_)) {
+      kc.mark_animated_property();
     }
+    return Ok(property);
   }
-  Ok(Property::Static(parse_val(kc)?))
+  Ok(Property::Static(parse_val(kc, limits)?))
 }
 
-struct RawKeyframe<T> {
-  t: f32,
-  value: Option<T>,
-  end: Option<T>,
-  easing: Easing,
-  spatial: Option<[f32; 4]>,
+#[inline(never)]
+fn parse_prop_scalar(c: &mut Cursor<'_>, limits: &Limits) -> Result<Property<f32>> {
+  parse_prop(c, limits, parse_scalar_val, parse_scalar_val)
 }
 
-/// Parses `[{t, s, e?, i, o, h?}, ...]` into a non-empty Timeline.
+#[inline(never)]
+fn parse_prop_vec2(c: &mut Cursor<'_>, limits: &Limits) -> Result<Property<Vec2>> {
+  parse_prop(c, limits, parse_vec2_val, parse_vec2_val)
+}
+
+#[inline(never)]
+fn parse_prop_color(c: &mut Cursor<'_>, limits: &Limits) -> Result<Property<Color>> {
+  parse_prop(c, limits, parse_color_val, parse_color_val)
+}
+
+#[inline(never)]
+fn parse_prop_path(c: &mut Cursor<'_>, limits: &Limits) -> Result<Property<PathData>> {
+  parse_prop(c, limits, parse_path_value, parse_path_value)
+}
+
+#[inline(never)]
+fn parse_prop_grad_stops(c: &mut Cursor<'_>, limits: &Limits) -> Result<Property<FloatList>> {
+  parse_prop(c, limits, parse_grad_stops_val, parse_grad_stops_val)
+}
+
+#[cfg(test)]
 fn parse_keyframes<T: Lerp + PartialEq, F: Fn(&mut Cursor<'_>) -> Result<T> + Copy>(c: &mut Cursor<'_>, limits: &Limits, parse_val: F) -> Result<Property<T>> {
-  let mut raw: Vec<RawKeyframe<T>> = Vec::new();
+  parse_keyframes_with(c, limits, |c| parse_val(c))
+}
+
+#[inline(never)]
+fn walk_keyframe_array(c: &mut Cursor<'_>, limits: &Limits, on_event: &mut dyn FnMut(&mut Cursor<'_>, KfEvent) -> Result<()>) -> Result<()> {
+  let mut count = 0usize;
+  let check = limits_check();
   for_each_element(c, |c| {
-    if limits_check() && raw.len() >= limits.max_keyframes {
+    if check && count >= limits.max_keyframes {
       return Err(Error::LimitExceeded(Limit::Keyframes));
     }
-    let keyframe = parse_one_keyframe(c, parse_val)?;
+    let meta = parse_one_keyframe_meta(c, on_event)?;
+    count += 1;
+    on_event(c, KfEvent::Finish(meta))
+  })
+}
 
-    c.reserve(&mut raw, 1)?;
-    raw.push(keyframe);
-    Ok(())
+/// Parses `[{t, s, e?, i, o, h?}, ...]` directly into a non-empty Timeline
+/// in a single pass without intermediate keyframe buffers.
+#[inline(never)]
+fn parse_keyframes_fn<T: Lerp + PartialEq>(c: &mut Cursor<'_>, limits: &Limits, parse_val: fn(&mut Cursor<'_>, &Limits) -> Result<T>) -> Result<Property<T>> {
+  parse_keyframes_with(c, limits, |c| parse_val(c, limits))
+}
+
+#[inline(always)]
+fn parse_keyframes_with<T: Lerp + PartialEq>(c: &mut Cursor<'_>, limits: &Limits, parse_val: impl Fn(&mut Cursor<'_>) -> Result<T>) -> Result<Property<T>> {
+  let mut first: Option<Keyframe<T>> = None;
+  let mut rest: Vec<Keyframe<T>> = Vec::new();
+  let mut sorted = true;
+  let mut cur_val: Option<T> = None;
+  let mut cur_end: Option<T> = None;
+
+  walk_keyframe_array(c, limits, &mut |c, ev| match ev {
+    KfEvent::Start => {
+      cur_val = Some(parse_val(c)?);
+      Ok(())
+    }
+    KfEvent::End => {
+      cur_end = Some(parse_val(c)?);
+      Ok(())
+    }
+    KfEvent::Finish(meta) => {
+      let val = cur_val.take();
+      let end = cur_end.take();
+      if let Some(first_kf) = first.as_ref() {
+        let prev = rest.last().unwrap_or(first_kf);
+        if !(prev.t <= meta.t) {
+          sorted = false;
+        }
+        let value = match val {
+          Some(v) => v,
+          None => {
+            let inherited = prev.end.as_ref().unwrap_or(&prev.value);
+            // This allocation amplification is independent of the authored
+            // keyframe/point caps. Charge before cloning, even when those
+            // structural checks are disabled.
+            c.charge_inherited_keyframe_bytes(inherited.clone_heap_bytes(), limits.max_inherited_keyframe_bytes)?;
+            inherited.clone()
+          }
+        };
+        c.reserve(&mut rest, 1)?;
+        rest.push(Keyframe {
+          t: meta.t,
+          value,
+          end,
+          easing: meta.easing,
+          spatial: meta.spatial,
+        });
+      } else {
+        let value = val.ok_or_else(|| invalid(c, "first keyframe has no value"))?;
+        c.allocate(core::mem::size_of::<Keyframe<T>>())?;
+        first = Some(Keyframe {
+          t: meta.t,
+          value,
+          end,
+          easing: meta.easing,
+          spatial: meta.spatial,
+        });
+      }
+      Ok(())
+    }
   })?;
 
-  // Resolve values: a keyframe without `s` (common for the final keyframe)
-  // takes the previous keyframe's segment end value.
-  let mut kfs: Vec<Keyframe<T>> = Vec::new();
-  c.reserve(&mut kfs, raw.len())?;
-  for rk in raw {
-    let value = match rk.value {
-      Some(v) => v,
-      None => match kfs.last() {
-        Some(prev) => {
-          let inherited = prev.end.as_ref().unwrap_or(&prev.value);
-          // This allocation amplification is independent of the authored
-          // keyframe/point caps. Charge before cloning, even when those
-          // structural checks are disabled.
-          c.charge_inherited_keyframe_bytes(inherited.clone_heap_bytes(), limits.max_inherited_keyframe_bytes)?;
-          inherited.clone()
-        }
-        None => return Err(invalid(c, "first keyframe has no value")),
-      },
-    };
-    kfs.push(Keyframe {
-      t: rk.t,
-      value,
-      end: rk.end,
-      easing: rk.easing,
-      spatial: rk.spatial,
-    });
-  }
   // Keyframes stay in FILE ORDER — rlottie never sorts them. Some real
   // files carry non-monotonic time lists (e.g. palindromic 39,36,..,36,39)
   // which rlottie's front/back checks collapse to a constant; sorting
   // would invent an animation the reference never plays.
-  let sorted = kfs.windows(2).all(|w| match w {
-    [a, b] => a.t <= b.t,
-    _ => true,
-  });
-  c.allocate(kfs.len().saturating_mul(core::mem::size_of::<Keyframe<T>>()))?;
-  let mut it = kfs.into_iter();
-  let first = it.next().ok_or_else(|| invalid(c, "empty keyframe list"))?;
-  let rest: Vec<Keyframe<T>> = it.collect();
+  let first = first.ok_or_else(|| invalid(c, "empty keyframe list"))?;
   if timeline_is_constant(&first, &rest) {
     return Ok(Property::Static(first.value));
   }
@@ -461,10 +769,9 @@ fn timeline_is_constant<T: PartialEq>(first: &Keyframe<T>, rest: &[Keyframe<T>])
     .all(|keyframe| keyframe.spatial.is_none() && &keyframe.value == value && keyframe.end.as_ref().is_none_or(|end| end == value))
 }
 
-fn parse_one_keyframe<T: Lerp, F: Fn(&mut Cursor<'_>) -> Result<T> + Copy>(c: &mut Cursor<'_>, parse_val: F) -> Result<RawKeyframe<T>> {
+#[inline(never)]
+fn parse_one_keyframe_meta(c: &mut Cursor<'_>, on_event: &mut dyn FnMut(&mut Cursor<'_>, KfEvent) -> Result<()>) -> Result<KeyframeMeta> {
   let mut t = 0.0f32;
-  let mut value: Option<T> = None;
-  let mut end: Option<T> = None;
   let mut hold = false;
   let mut o = (Easing::LINEAR.ox, Easing::LINEAR.oy);
   let mut i = (Easing::LINEAR.ix, Easing::LINEAR.iy);
@@ -472,8 +779,8 @@ fn parse_one_keyframe<T: Lerp, F: Fn(&mut Cursor<'_>) -> Result<T> + Copy>(c: &m
   let mut ti: Option<Vec2> = None;
   parse_object_once!(c, |c, key| {
     b"t" => { t = parse_f32(c)?; },
-    b"s" => { value = Some(parse_val(c)?); },
-    b"e" => { end = Some(parse_val(c)?); },
+    b"s" => { on_event(c, KfEvent::Start)?; },
+    b"e" => { on_event(c, KfEvent::End)?; },
     b"h" => { hold = parse_bool(c)?; },
     b"o" => { o = parse_easing_handle(c)?; },
     b"i" => { i = parse_easing_handle(c)?; },
@@ -493,10 +800,11 @@ fn parse_one_keyframe<T: Lerp, F: Fn(&mut Cursor<'_>) -> Result<T> + Copy>(c: &m
     (None, Some(t1)) if t1 != Vec2::ZERO => Some([0.0, 0.0, t1.x, t1.y]),
     _ => None,
   };
-  Ok(RawKeyframe { t, value, end, easing, spatial })
+  Ok(KeyframeMeta { t, easing, spatial })
 }
 
 /// `{x: n|[n], y: n|[n]}` easing handle.
+#[inline(never)]
 fn parse_easing_handle(c: &mut Cursor<'_>) -> Result<(f32, f32)> {
   let mut x = 0.0f32;
   let mut y = 0.0f32;
@@ -516,28 +824,31 @@ fn parse_easing_handle(c: &mut Cursor<'_>) -> Result<(f32, f32)> {
 // Transform
 // ---------------------------------------------------------------------------
 
+#[inline(never)]
 fn parse_transform(c: &mut Cursor<'_>, limits: &Limits) -> Result<Transform> {
   let mut tf = Transform::identity();
   parse_object_once!(c, |c, key| {
-    b"a" => { tf.anchor = parse_property(c, limits, parse_vec2)?; },
+    b"a" => { tf.anchor = parse_prop_vec2(c, limits)?; },
     b"p" => { tf.position = parse_position(c, limits)?; },
-    b"s" => { tf.scale = parse_property(c, limits, parse_vec2)?; },
-    b"r" => { tf.rotation = parse_property(c, limits, parse_scalar)?; },
+    b"s" => { tf.scale = parse_prop_vec2(c, limits)?; },
+    b"r" => { tf.rotation = parse_prop_scalar(c, limits)?; },
     // A 3D layer (`ddd`) has `rx`, `ry`, `rz` and `or` instead of `r`.
     // Like rlottie, `rz` is its Z rotation and `or` is not applied.
-    b"rx" => { tf.rotation_3d_mut().x = parse_property(c, limits, parse_scalar)?; },
-    b"ry" => { tf.rotation_3d_mut().y = parse_property(c, limits, parse_scalar)?; },
-    b"rz" => { tf.rotation = parse_property(c, limits, parse_scalar)?; },
-    b"o" => { tf.opacity = parse_property(c, limits, parse_scalar)?; },
-    b"sk" => { tf.skew = parse_property(c, limits, parse_scalar)?; },
-    b"sa" => { tf.skew_axis = parse_property(c, limits, parse_scalar)?; },
+    b"rx" => { tf.rotation_3d_mut().x = parse_prop_scalar(c, limits)?; },
+    b"ry" => { tf.rotation_3d_mut().y = parse_prop_scalar(c, limits)?; },
+    b"rz" => { tf.rotation = parse_prop_scalar(c, limits)?; },
+    b"o" => { tf.opacity = parse_prop_scalar(c, limits)?; },
+    b"sk" => { tf.skew = parse_prop_scalar(c, limits)?; },
+    b"sa" => { tf.skew_axis = parse_prop_scalar(c, limits)?; },
     _ => { c.skip_value()?; },
   })?;
+  tf.refresh_flags();
   Ok(tf)
 }
 
 /// Position property: either a normal `{a,k}` Vec2 property or the split
 /// form `{s: true, x: {a,k}, y: {a,k}}`.
+#[inline(never)]
 fn parse_position(c: &mut Cursor<'_>, limits: &Limits) -> Result<Position> {
   let mut split = false;
   let mut k: Option<Property<Vec2>> = None;
@@ -547,10 +858,10 @@ fn parse_position(c: &mut Cursor<'_>, limits: &Limits) -> Result<Position> {
   let mut y_pos: Option<usize> = None;
   parse_object_once!(c, |c, key| {
     b"s" => { split = parse_bool(c)?; },
-    b"k" => { k = Some(parse_property_k(c, limits, parse_vec2)?); },
+    b"k" => { k = Some(parse_prop_k(c, limits, parse_vec2_val, parse_vec2_val)?); },
     b"x" => {
       if split {
-        x = Some(parse_property(c, limits, parse_scalar)?);
+        x = Some(parse_prop_scalar(c, limits)?);
       } else {
         x_pos = Some(c.pos());
         c.skip_value()?;
@@ -558,7 +869,7 @@ fn parse_position(c: &mut Cursor<'_>, limits: &Limits) -> Result<Position> {
     },
     b"y" => {
       if split {
-        y = Some(parse_property(c, limits, parse_scalar)?);
+        y = Some(parse_prop_scalar(c, limits)?);
       } else {
         y_pos = Some(c.pos());
         c.skip_value()?;
@@ -569,12 +880,12 @@ fn parse_position(c: &mut Cursor<'_>, limits: &Limits) -> Result<Position> {
   if split {
     let x = match (x, x_pos) {
       (Some(x), _) => x,
-      (None, Some(pos)) => parse_property(&mut c.fork_at(pos), limits, parse_scalar)?,
+      (None, Some(pos)) => parse_prop_scalar(&mut c.fork_at(pos), limits)?,
       (None, None) => return Err(invalid(c, "split position missing x")),
     };
     let y = match (y, y_pos) {
       (Some(y), _) => y,
-      (None, Some(pos)) => parse_property(&mut c.fork_at(pos), limits, parse_scalar)?,
+      (None, Some(pos)) => parse_prop_scalar(&mut c.fork_at(pos), limits)?,
       (None, None) => return Err(invalid(c, "split position missing y")),
     };
     Ok(Position::Split { x, y })
@@ -615,6 +926,7 @@ struct ShapeList {
   gradient_strokes: usize,
   max_dashed_source_segment: f32,
   dashed_source_len: f32,
+  computed_path_spans: usize,
   dashed_piece_estimate: usize,
   repeater_product: usize,
   child_repeater_product: usize,
@@ -632,6 +944,7 @@ impl Default for ShapeList {
       gradient_strokes: 0,
       max_dashed_source_segment: 0.0,
       dashed_source_len: 0.0,
+      computed_path_spans: 0,
       dashed_piece_estimate: 0,
       repeater_product: 1,
       child_repeater_product: 1,
@@ -643,6 +956,20 @@ impl Default for ShapeList {
 }
 
 impl ShapeList {
+  #[cold]
+  #[inline(never)]
+  fn ensure_path_spans(&mut self) {
+    if let Some(pending) = self.shapes.get(self.computed_path_spans..) {
+      for shape in pending {
+        let (segment_span, path_span) = path_span_metrics(shape);
+        self.max_dashed_source_segment = self.max_dashed_source_segment.max(segment_span);
+        self.dashed_source_len += path_span;
+      }
+      self.computed_path_spans = self.shapes.len();
+    }
+  }
+
+  #[inline(never)]
   fn push(&mut self, s: Shape, c: &Cursor<'_>, limits: &Limits, count: &mut ShapeCounts) -> Result<()> {
     if is_paint(&s) {
       count.paints += 1;
@@ -684,6 +1011,7 @@ impl ShapeList {
       }
     }
     if is_dashed_stroke(&s) {
+      self.ensure_path_spans();
       self.dashed_strokes += 1;
       if limits_check() && self.dashed_strokes > limits.max_dashed_strokes_per_group {
         return Err(Error::LimitExceeded(Limit::DashedStrokesPerGroup));
@@ -704,9 +1032,6 @@ impl ShapeList {
         return Err(Error::LimitExceeded(Limit::GradientStrokesPerGroup));
       }
     }
-    let (segment_span, path_span) = path_span_metrics(&s);
-    self.max_dashed_source_segment = self.max_dashed_source_segment.max(segment_span);
-    self.dashed_source_len += path_span;
     if is_geometry_source(&s) {
       self.source_items += 1;
     }
@@ -749,9 +1074,14 @@ fn parse_shape_list(c: &mut Cursor<'_>, limits: &Limits, depth: usize, count: &m
         return Ok((list.shapes, list.transform));
       };
       let child_repeater_product = list.max_repeater_product;
+      let has_anchor_consumer = list
+        .shapes
+        .iter()
+        .any(|s| matches!(s, Shape::Stroke(_) | Shape::GradientStroke(_) | Shape::RoundCorners(_)));
       let group = Shape::Group(c.alloc_box(Group {
         transform: list.transform.unwrap_or_else(Transform::identity),
         shapes: list.shapes,
+        has_anchor_consumer,
       })?);
       if let Some(cursor) = cursor {
         *c = cursor;
@@ -759,20 +1089,8 @@ fn parse_shape_list(c: &mut Cursor<'_>, limits: &Limits, depth: usize, count: &m
         // `ty:gr` was already known when `it` began. Its children were read
         // directly; finish the enclosing object without rescanning the array.
         // Group metadata (including `hd`) does not affect its rendering.
-        loop {
-          c.skip_ws();
-          match c.bump() {
-            Some(b'}') => break,
-            Some(b',') => {
-              c.skip_ws();
-              c.read_string_bytes()?;
-              c.skip_ws();
-              c.expect(b':')?;
-              c.skip_value()?;
-            }
-            Some(b) => return Err(json_err(c, JsonErrorKind::UnexpectedByte(b))),
-            None => return Err(json_err(c, JsonErrorKind::UnexpectedEof)),
-          }
+        while c.next_remaining_key()?.is_some() {
+          c.skip_value()?;
         }
       }
       list = parent;
@@ -825,6 +1143,7 @@ fn is_geometry_source(shape: &Shape) -> bool {
   matches!(shape, Shape::Path(_) | Shape::Rect(_) | Shape::Ellipse(_) | Shape::Polystar(_) | Shape::Group(_))
 }
 
+#[inline(never)]
 fn is_focal_radial_gradient(shape: &Shape) -> bool {
   match shape {
     Shape::GradientFill(fill) => fill.kind == GradientKind::Radial && property_max_abs_f32(&fill.highlight_len).is_some_and(|value| value > 0.001),
@@ -833,6 +1152,7 @@ fn is_focal_radial_gradient(shape: &Shape) -> bool {
   }
 }
 
+#[inline(never)]
 fn redundant_opaque_gradient_fill(previous: &Shape, next: &Shape) -> bool {
   let (Shape::GradientFill(previous), Shape::GradientFill(next)) = (previous, next) else {
     return false;
@@ -898,6 +1218,8 @@ fn repeater_copies(shape: &Shape) -> Option<usize> {
   }
 }
 
+#[cold]
+#[inline(never)]
 fn dash_piece_estimate(shape: &Shape, source_len: f32) -> Option<usize> {
   let dashes = match shape {
     Shape::Stroke(stroke) => &stroke.dashes,
@@ -975,24 +1297,6 @@ fn property_max_abs_f32(property: &Property<f32>) -> Option<f32> {
   }
 }
 
-/// Every `PathData` a path property can evaluate to. Interpolated frames
-/// stay within their two keyframes, so the authored ones bound the timeline.
-fn path_keyframe_values(property: &Property<PathData>) -> Vec<&PathData> {
-  match property {
-    Property::Static(data) => vec![data],
-    Property::Animated(timeline) => {
-      let mut values = Vec::with_capacity(2 * (timeline.rest.len() + 1));
-      values.push(&timeline.first.value);
-      values.extend(timeline.first.end.as_ref());
-      for keyframe in &timeline.rest {
-        values.push(&keyframe.value);
-        values.extend(keyframe.end.as_ref());
-      }
-      values
-    }
-  }
-}
-
 /// Upper bound on one cubic's arclength, in the Chebyshev metric the dash
 /// limits use: the control polygon. chord <= L <= polygon holds for any
 /// bezier (Gravesen, "Adaptive subdivision and the length and energy of
@@ -1046,15 +1350,608 @@ fn path_span_metrics(shape: &Shape) -> (f32, f32) {
   };
   let mut max = 0.0f32;
   let mut total = 0.0f32;
-  for data in path_keyframe_values(&path.path) {
+  let mut visit = |data: &PathData| {
     let (segment_max, segment_sum) = path_data_span(data);
     max = max.max(segment_max);
     total = total.max(segment_sum);
+  };
+  match &path.path {
+    Property::Static(data) => visit(data),
+    Property::Animated(timeline) => {
+      visit(&timeline.first.value);
+      if let Some(end) = &timeline.first.end {
+        visit(end);
+      }
+      for keyframe in &timeline.rest {
+        visit(&keyframe.value);
+        if let Some(end) = &keyframe.end {
+          visit(end);
+        }
+      }
+    }
   }
   (max, total)
 }
 
+/// Iterates the remaining fields of a JSON object whose first field was just consumed.
+#[inline]
+fn for_each_remaining_field<'a>(c: &mut Cursor<'a>, mut f: impl FnMut(&mut Cursor<'a>, &'a [u8]) -> Result<()>) -> Result<()> {
+  while let Some(key) = c.next_remaining_key()? {
+    f(c, key)?;
+  }
+  Ok(())
+}
+
+#[inline(never)]
+fn parse_miter_limit(c: &mut Cursor<'_>, limits: &Limits) -> Result<f32> {
+  c.skip_ws();
+  if c.peek() == Some(b'{') {
+    Ok(parse_prop_scalar(c, limits)?.eval(0.0))
+  } else {
+    parse_f32(c)
+  }
+}
+
+#[inline(never)]
+fn finish_shape_tr(c: &mut Cursor<'_>, limits: &Limits) -> Result<ParsedItem> {
+  let mut tf = Transform::identity();
+  let mut hidden = false;
+  let mut seen = SeenFields::default();
+  for_each_remaining_field(c, |c, key| {
+    if hidden {
+      return c.skip_value();
+    }
+    match_once!(seen, key, {
+      b"hd" => { hidden = parse_bool(c)?; },
+      b"a" => { tf.anchor = parse_prop_vec2(c, limits)?; },
+      b"p" => { tf.position = parse_position(c, limits)?; },
+      b"s" => { tf.scale = parse_prop_vec2(c, limits)?; },
+      b"r" => { tf.rotation = parse_prop_scalar(c, limits)?; },
+      b"o" => { tf.opacity = parse_prop_scalar(c, limits)?; },
+      _ => { c.skip_value()?; },
+    });
+    Ok(())
+  })?;
+  if hidden {
+    return Ok(ParsedItem::Ignored);
+  }
+  tf.refresh_flags();
+  Ok(ParsedItem::GroupTransform(tf))
+}
+
+#[inline(never)]
+fn finish_shape_fl(c: &mut Cursor<'_>, limits: &Limits, obj_start: usize) -> Result<ParsedItem> {
+  let mut fill = Fill {
+    color: Property::Static(Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+    opacity: Property::Static(100.0),
+    rule: FillRule::NonZero,
+  };
+  let mut hidden = false;
+  let mut seen = SeenFields::default();
+  for_each_remaining_field(c, |c, key| {
+    if hidden {
+      return c.skip_value();
+    }
+    match_once!(seen, key, {
+      b"hd" => { hidden = parse_bool(c)?; },
+      b"c" => { fill.color = parse_prop_color(c, limits)?; },
+      b"o" => { fill.opacity = parse_prop_scalar(c, limits)?; },
+      b"r" => { fill.rule = if parse_f32(c)? as i64 == 2 { FillRule::EvenOdd } else { FillRule::NonZero }; },
+      _ => { c.skip_value()?; },
+    });
+    Ok(())
+  })?;
+  if hidden {
+    return Ok(ParsedItem::Ignored);
+  }
+  if seen.0 & (1 << 1) == 0 {
+    return Err(Error::InvalidLottie {
+      offset: obj_start,
+      what: "fill missing color",
+    });
+  }
+  Ok(ParsedItem::Shape(Shape::Fill(fill)))
+}
+
+#[inline(never)]
+fn finish_shape_st(c: &mut Cursor<'_>, limits: &Limits, obj_start: usize) -> Result<ParsedItem> {
+  let mut st = Stroke {
+    color: Property::Static(Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+    opacity: Property::Static(100.0),
+    width: Property::Static(0.0),
+    cap: Cap::Butt,
+    join: Join::Miter,
+    miter_limit: 1.0,
+    dashes: Vec::new(),
+  };
+  let mut line_cap = 1.0f32;
+  let mut line_join = 1.0f32;
+  let mut miter_limit = 0.0f32;
+  let mut hidden = false;
+  let mut seen = SeenFields::default();
+  for_each_remaining_field(c, |c, key| {
+    if hidden {
+      return c.skip_value();
+    }
+    match_once!(seen, key, {
+      b"hd" => { hidden = parse_bool(c)?; },
+      b"c" => { st.color = parse_prop_color(c, limits)?; },
+      b"w" => { st.width = parse_prop_scalar(c, limits)?; },
+      b"o" => { st.opacity = parse_prop_scalar(c, limits)?; },
+      b"d" => { st.dashes = parse_dashes(c, limits)?; },
+      b"lc" => { line_cap = parse_f32(c)?; },
+      b"lj" => { line_join = parse_f32(c)?; },
+      b"ml" => { miter_limit = parse_miter_limit(c, limits)?; },
+      _ => { c.skip_value()?; },
+    });
+    Ok(())
+  })?;
+  if hidden {
+    return Ok(ParsedItem::Ignored);
+  }
+  if seen.0 & (1 << 1) == 0 {
+    return Err(Error::InvalidLottie {
+      offset: obj_start,
+      what: "stroke missing color",
+    });
+  }
+  if seen.0 & (1 << 2) == 0 {
+    return Err(Error::InvalidLottie {
+      offset: obj_start,
+      what: "stroke missing width",
+    });
+  }
+  st.cap = match line_cap as i64 {
+    2 => Cap::Round,
+    3 => Cap::Square,
+    _ => Cap::Butt,
+  };
+  st.join = match line_join as i64 {
+    2 => Join::Round,
+    3 => Join::Bevel,
+    _ => Join::Miter,
+  };
+  st.miter_limit = miter_limit.max(1.0);
+  Ok(ParsedItem::Shape(Shape::Stroke(c.alloc_box(st)?)))
+}
+
+#[inline(never)]
+fn finish_shape_gf(c: &mut Cursor<'_>, limits: &Limits, obj_start: usize) -> Result<ParsedItem> {
+  let mut gf = GradientFill {
+    kind: GradientKind::Linear,
+    start: Property::Static(Vec2::ZERO),
+    end: Property::Static(Vec2::ZERO),
+    highlight_len: Property::Static(0.0),
+    highlight_angle: Property::Static(0.0),
+    stops: Property::Static(FloatList(Vec::new())),
+    color_count: 0,
+    opacity: Property::Static(100.0),
+    rule: FillRule::NonZero,
+  };
+  let mut grad_type = 1.0f32;
+  let mut hidden = false;
+  let mut seen = SeenFields::default();
+  for_each_remaining_field(c, |c, key| {
+    if hidden {
+      return c.skip_value();
+    }
+    match_once!(seen, key, {
+      b"hd" => { hidden = parse_bool(c)?; },
+      b"t" => { grad_type = parse_f32(c)?; },
+      b"s" => { gf.start = parse_prop_vec2(c, limits)?; },
+      b"e" => { gf.end = parse_prop_vec2(c, limits)?; },
+      b"g" => {
+        let (stops, count) = parse_gradient_stops(c, limits)?;
+        gf.stops = stops;
+        gf.color_count = count;
+      },
+      b"o" => { gf.opacity = parse_prop_scalar(c, limits)?; },
+      b"h" => { gf.highlight_len = parse_prop_scalar(c, limits)?; },
+      b"a" => { gf.highlight_angle = parse_prop_scalar(c, limits)?; },
+      b"r" => { gf.rule = if parse_f32(c)? as i64 == 2 { FillRule::EvenOdd } else { FillRule::NonZero }; },
+      _ => { c.skip_value()?; },
+    });
+    Ok(())
+  })?;
+  if hidden {
+    return Ok(ParsedItem::Ignored);
+  }
+  if seen.0 & (1 << 2) == 0 {
+    return Err(Error::InvalidLottie {
+      offset: obj_start,
+      what: "gradient missing start",
+    });
+  }
+  if seen.0 & (1 << 3) == 0 {
+    return Err(Error::InvalidLottie {
+      offset: obj_start,
+      what: "gradient missing end",
+    });
+  }
+  if seen.0 & (1 << 4) == 0 {
+    return Err(Error::InvalidLottie {
+      offset: obj_start,
+      what: "gradient missing stops",
+    });
+  }
+  gf.kind = if grad_type as i64 == 2 { GradientKind::Radial } else { GradientKind::Linear };
+  Ok(ParsedItem::Shape(Shape::GradientFill(c.alloc_box(gf)?)))
+}
+
+#[inline(never)]
+fn finish_shape_tm(c: &mut Cursor<'_>, limits: &Limits) -> Result<ParsedItem> {
+  let mut tm = Trim {
+    start: Property::Static(0.0),
+    end: Property::Static(100.0),
+    offset: Property::Static(0.0),
+    mode: TrimMode::Simultaneous,
+  };
+  let mut trim_mode = 1.0f32;
+  let mut hidden = false;
+  let mut seen = SeenFields::default();
+  for_each_remaining_field(c, |c, key| {
+    if hidden {
+      return c.skip_value();
+    }
+    match_once!(seen, key, {
+      b"hd" => { hidden = parse_bool(c)?; },
+      b"s" => { tm.start = parse_prop_scalar(c, limits)?; },
+      b"e" => { tm.end = parse_prop_scalar(c, limits)?; },
+      b"o" => { tm.offset = parse_prop_scalar(c, limits)?; },
+      b"m" => { trim_mode = parse_f32(c)?; },
+      _ => { c.skip_value()?; },
+    });
+    Ok(())
+  })?;
+  if hidden {
+    return Ok(ParsedItem::Ignored);
+  }
+  tm.mode = if trim_mode as i64 == 2 { TrimMode::Individual } else { TrimMode::Simultaneous };
+  Ok(ParsedItem::Shape(Shape::Trim(c.alloc_box(tm)?)))
+}
+
+struct ShapeItemDeferred {
+  p_pos: Option<usize>,
+  s_pos: Option<usize>,
+  r_pos: Option<usize>,
+  c_pos: Option<usize>,
+  o_pos: Option<usize>,
+  a_pos: Option<usize>,
+  w_pos: Option<usize>,
+  e_pos: Option<usize>,
+  g_pos: Option<usize>,
+  d_pos: Option<usize>,
+  pt_pos: Option<usize>,
+  ir_pos: Option<usize>,
+  or_pos: Option<usize>,
+  is_pos: Option<usize>,
+  os_pos: Option<usize>,
+  h_pos: Option<usize>,
+  tr_pos: Option<usize>,
+  direction_after_type: bool,
+  star_type: f32,
+  grad_type: f32,
+  trim_mode: f32,
+  line_cap: f32,
+  line_join: f32,
+  miter_limit: f32,
+}
+
+#[inline(never)]
+fn prop_vec2_req(fc: &mut Cursor<'_>, limits: &Limits, obj_start: usize, pos: Option<usize>, what: &'static str) -> Result<Property<Vec2>> {
+  let pos = pos.ok_or(Error::InvalidLottie { offset: obj_start, what })?;
+  fc.rewind(pos);
+  parse_prop_vec2(fc, limits)
+}
+
+#[inline(never)]
+fn prop_scalar_req(fc: &mut Cursor<'_>, limits: &Limits, obj_start: usize, pos: Option<usize>, what: &'static str) -> Result<Property<f32>> {
+  let pos = pos.ok_or(Error::InvalidLottie { offset: obj_start, what })?;
+  fc.rewind(pos);
+  parse_prop_scalar(fc, limits)
+}
+
+#[inline(never)]
+fn prop_color_req(fc: &mut Cursor<'_>, limits: &Limits, obj_start: usize, pos: Option<usize>, what: &'static str) -> Result<Property<Color>> {
+  let pos = pos.ok_or(Error::InvalidLottie { offset: obj_start, what })?;
+  fc.rewind(pos);
+  parse_prop_color(fc, limits)
+}
+
+#[inline(never)]
+fn set_scalar_opt(slot: &mut Property<f32>, fc: &mut Cursor<'_>, limits: &Limits, pos: Option<usize>) -> Result<()> {
+  if let Some(pos) = pos {
+    fc.rewind(pos);
+    *slot = parse_prop_scalar(fc, limits)?;
+  }
+  Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn build_shape_item_deferred(c: &Cursor<'_>, limits: &Limits, obj_start: usize, ty: &[u8; 2], f: &ShapeItemDeferred) -> Result<ParsedItem> {
+  // Share a single forked cursor and write properties directly into heap-allocated
+  // Box fields to eliminate 900-byte stack temporaries and per-field drop glue.
+  let mut fc = c.fork_at(0);
+  let direction_reversed = |fc: &mut Cursor<'_>| -> bool {
+    f.direction_after_type
+      && f.d_pos.is_some_and(|p| {
+        fc.rewind(p);
+        parse_f32(fc).unwrap_or(1.0) == 3.0
+      })
+  };
+  let fill_rule_from_r = |fc: &mut Cursor<'_>| -> Result<FillRule> {
+    match f.r_pos {
+      Some(pos) => {
+        fc.rewind(pos);
+        Ok(if parse_f32(fc)? as i64 == 2 { FillRule::EvenOdd } else { FillRule::NonZero })
+      }
+      None => Ok(FillRule::NonZero),
+    }
+  };
+  let stroke_cap = match f.line_cap as i64 {
+    2 => Cap::Round,
+    3 => Cap::Square,
+    _ => Cap::Butt,
+  };
+  let stroke_join = match f.line_join as i64 {
+    2 => Join::Round,
+    3 => Join::Bevel,
+    _ => Join::Miter,
+  };
+
+  match ty {
+    b"rc" => {
+      let mut rc = RectShape {
+        position: prop_vec2_req(&mut fc, limits, obj_start, f.p_pos, "rect missing p")?,
+        size: prop_vec2_req(&mut fc, limits, obj_start, f.s_pos, "rect missing s")?,
+        radius: Property::Static(0.0),
+        reversed: direction_reversed(&mut fc),
+      };
+      set_scalar_opt(&mut rc.radius, &mut fc, limits, f.r_pos)?;
+      Ok(ParsedItem::Shape(Shape::Rect(rc)))
+    }
+    b"el" => Ok(ParsedItem::Shape(Shape::Ellipse(EllipseShape {
+      position: prop_vec2_req(&mut fc, limits, obj_start, f.p_pos, "ellipse missing p")?,
+      size: prop_vec2_req(&mut fc, limits, obj_start, f.s_pos, "ellipse missing s")?,
+      reversed: direction_reversed(&mut fc),
+    }))),
+    b"fl" => {
+      let mut fl = Fill {
+        color: prop_color_req(&mut fc, limits, obj_start, f.c_pos, "fill missing color")?,
+        opacity: Property::Static(100.0),
+        rule: FillRule::NonZero,
+      };
+      set_scalar_opt(&mut fl.opacity, &mut fc, limits, f.o_pos)?;
+      fl.rule = fill_rule_from_r(&mut fc)?;
+      Ok(ParsedItem::Shape(Shape::Fill(fl)))
+    }
+    b"tr" => {
+      let mut tf = Transform::identity();
+      if let Some(pos) = f.a_pos {
+        fc.rewind(pos);
+        tf.anchor = parse_prop_vec2(&mut fc, limits)?;
+      }
+      if let Some(pos) = f.p_pos {
+        fc.rewind(pos);
+        tf.position = parse_position(&mut fc, limits)?;
+      }
+      if let Some(pos) = f.s_pos {
+        fc.rewind(pos);
+        tf.scale = parse_prop_vec2(&mut fc, limits)?;
+      }
+      set_scalar_opt(&mut tf.rotation, &mut fc, limits, f.r_pos)?;
+      set_scalar_opt(&mut tf.opacity, &mut fc, limits, f.o_pos)?;
+      tf.refresh_flags();
+      Ok(ParsedItem::GroupTransform(tf))
+    }
+    b"st" => {
+      if f.c_pos.is_none() {
+        return Err(Error::InvalidLottie { offset: obj_start, what: "stroke missing color" });
+      }
+      if f.w_pos.is_none() {
+        return Err(Error::InvalidLottie { offset: obj_start, what: "stroke missing width" });
+      }
+      let mut st = c.alloc_box(Stroke {
+        color: Property::Static(Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+        opacity: Property::Static(100.0),
+        width: Property::Static(0.0),
+        cap: stroke_cap,
+        join: stroke_join,
+        miter_limit: f.miter_limit.max(1.0),
+        dashes: Vec::new(),
+      })?;
+      st.color = prop_color_req(&mut fc, limits, obj_start, f.c_pos, "stroke missing color")?;
+      st.width = prop_scalar_req(&mut fc, limits, obj_start, f.w_pos, "stroke missing width")?;
+      set_scalar_opt(&mut st.opacity, &mut fc, limits, f.o_pos)?;
+      if let Some(pos) = f.d_pos {
+        fc.rewind(pos);
+        st.dashes = parse_dashes(&mut fc, limits)?;
+      }
+      Ok(ParsedItem::Shape(Shape::Stroke(st)))
+    }
+    b"gf" => {
+      let g_pos_ = f.g_pos.ok_or(Error::InvalidLottie { offset: obj_start, what: "gradient missing stops" })?;
+      if f.s_pos.is_none() {
+        return Err(Error::InvalidLottie { offset: obj_start, what: "gradient missing start" });
+      }
+      if f.e_pos.is_none() {
+        return Err(Error::InvalidLottie { offset: obj_start, what: "gradient missing end" });
+      }
+      let mut gf = c.alloc_box(GradientFill {
+        kind: if f.grad_type as i64 == 2 { GradientKind::Radial } else { GradientKind::Linear },
+        start: Property::Static(Vec2::ZERO),
+        end: Property::Static(Vec2::ZERO),
+        highlight_len: Property::Static(0.0),
+        highlight_angle: Property::Static(0.0),
+        stops: Property::Static(FloatList(Vec::new())),
+        color_count: 0,
+        opacity: Property::Static(100.0),
+        rule: FillRule::NonZero,
+      })?;
+      gf.start = prop_vec2_req(&mut fc, limits, obj_start, f.s_pos, "gradient missing start")?;
+      gf.end = prop_vec2_req(&mut fc, limits, obj_start, f.e_pos, "gradient missing end")?;
+      fc.rewind(g_pos_);
+      let (stops, count) = parse_gradient_stops(&mut fc, limits)?;
+      gf.stops = stops;
+      gf.color_count = count;
+      set_scalar_opt(&mut gf.opacity, &mut fc, limits, f.o_pos)?;
+      gf.rule = fill_rule_from_r(&mut fc)?;
+      set_scalar_opt(&mut gf.highlight_len, &mut fc, limits, f.h_pos)?;
+      set_scalar_opt(&mut gf.highlight_angle, &mut fc, limits, f.a_pos)?;
+      Ok(ParsedItem::Shape(Shape::GradientFill(gf)))
+    }
+    b"tm" => {
+      let mut tm = c.alloc_box(Trim {
+        start: Property::Static(0.0),
+        end: Property::Static(100.0),
+        offset: Property::Static(0.0),
+        mode: if f.trim_mode as i64 == 2 { TrimMode::Individual } else { TrimMode::Simultaneous },
+      })?;
+      set_scalar_opt(&mut tm.start, &mut fc, limits, f.s_pos)?;
+      set_scalar_opt(&mut tm.end, &mut fc, limits, f.e_pos)?;
+      set_scalar_opt(&mut tm.offset, &mut fc, limits, f.o_pos)?;
+      Ok(ParsedItem::Shape(Shape::Trim(tm)))
+    }
+    b"gs" => {
+      let g_pos_ = f.g_pos.ok_or(Error::InvalidLottie { offset: obj_start, what: "gradient stroke missing stops" })?;
+      if f.w_pos.is_none() {
+        return Err(Error::InvalidLottie { offset: obj_start, what: "gradient stroke missing width" });
+      }
+      if f.s_pos.is_none() {
+        return Err(Error::InvalidLottie { offset: obj_start, what: "gradient stroke missing start" });
+      }
+      if f.e_pos.is_none() {
+        return Err(Error::InvalidLottie { offset: obj_start, what: "gradient stroke missing end" });
+      }
+      let mut gs = c.alloc_box(GradientStroke {
+        kind: if f.grad_type as i64 == 2 { GradientKind::Radial } else { GradientKind::Linear },
+        start: Property::Static(Vec2::ZERO),
+        end: Property::Static(Vec2::ZERO),
+        highlight_len: Property::Static(0.0),
+        highlight_angle: Property::Static(0.0),
+        stops: Property::Static(FloatList(Vec::new())),
+        color_count: 0,
+        opacity: Property::Static(100.0),
+        width: Property::Static(0.0),
+        cap: stroke_cap,
+        join: stroke_join,
+        miter_limit: f.miter_limit.max(1.0),
+        dashes: Vec::new(),
+      })?;
+      gs.start = prop_vec2_req(&mut fc, limits, obj_start, f.s_pos, "gradient stroke missing start")?;
+      gs.end = prop_vec2_req(&mut fc, limits, obj_start, f.e_pos, "gradient stroke missing end")?;
+      fc.rewind(g_pos_);
+      let (stops, count) = parse_gradient_stops(&mut fc, limits)?;
+      gs.stops = stops;
+      gs.color_count = count;
+      gs.width = prop_scalar_req(&mut fc, limits, obj_start, f.w_pos, "gradient stroke missing width")?;
+      set_scalar_opt(&mut gs.opacity, &mut fc, limits, f.o_pos)?;
+      if let Some(pos) = f.d_pos {
+        fc.rewind(pos);
+        gs.dashes = parse_dashes(&mut fc, limits)?;
+      }
+      set_scalar_opt(&mut gs.highlight_len, &mut fc, limits, f.h_pos)?;
+      set_scalar_opt(&mut gs.highlight_angle, &mut fc, limits, f.a_pos)?;
+      Ok(ParsedItem::Shape(Shape::GradientStroke(gs)))
+    }
+    b"sr" => {
+      if f.p_pos.is_none() {
+        return Err(Error::InvalidLottie { offset: obj_start, what: "polystar missing p" });
+      }
+      let mut sr = c.alloc_box(PolystarShape {
+        star: f.star_type as i64 != 2,
+        reversed: direction_reversed(&mut fc),
+        points: Property::Static(5.0),
+        position: Property::Static(Vec2::ZERO),
+        rotation: Property::Static(0.0),
+        inner_radius: Property::Static(0.0),
+        outer_radius: Property::Static(0.0),
+        inner_roundness: Property::Static(0.0),
+        outer_roundness: Property::Static(0.0),
+      })?;
+      set_scalar_opt(&mut sr.points, &mut fc, limits, f.pt_pos)?;
+      if limits_check() && property_max_abs_f32(&sr.points).is_some_and(|value| value > limits.max_polystar_points) {
+        return Err(Error::LimitExceeded(Limit::PolystarPoints));
+      }
+      sr.position = prop_vec2_req(&mut fc, limits, obj_start, f.p_pos, "polystar missing p")?;
+      set_scalar_opt(&mut sr.rotation, &mut fc, limits, f.r_pos)?;
+      set_scalar_opt(&mut sr.inner_radius, &mut fc, limits, f.ir_pos)?;
+      set_scalar_opt(&mut sr.outer_radius, &mut fc, limits, f.or_pos)?;
+      set_scalar_opt(&mut sr.inner_roundness, &mut fc, limits, f.is_pos)?;
+      set_scalar_opt(&mut sr.outer_roundness, &mut fc, limits, f.os_pos)?;
+      Ok(ParsedItem::Shape(Shape::Polystar(sr)))
+    }
+    b"rd" => {
+      let mut rd = c.alloc_box(RoundCorners { radius: Property::Static(0.0) })?;
+      set_scalar_opt(&mut rd.radius, &mut fc, limits, f.r_pos)?;
+      Ok(ParsedItem::Shape(Shape::RoundCorners(rd)))
+    }
+    b"rp" => {
+      let mut rp = c.alloc_box(Repeater {
+        copies: Property::Static(1.0),
+        offset: Property::Static(0.0),
+        transform: Transform::identity(),
+        start_opacity: Property::Static(100.0),
+        end_opacity: Property::Static(100.0),
+      })?;
+      set_scalar_opt(&mut rp.copies, &mut fc, limits, f.c_pos)?;
+      if limits_check() && property_max_abs_f32(&rp.copies).is_some_and(|copies| copies > limits.max_repeater_copies) {
+        return Err(Error::LimitExceeded(Limit::RepeaterCopies));
+      }
+      set_scalar_opt(&mut rp.offset, &mut fc, limits, f.o_pos)?;
+      if let Some(pos) = f.tr_pos {
+        fc.rewind(pos);
+        let (transform, start_opacity, end_opacity) = parse_repeater_transform(&mut fc, limits)?;
+        rp.transform = transform;
+        rp.start_opacity = start_opacity;
+        rp.end_opacity = end_opacity;
+      }
+      Ok(ParsedItem::Shape(Shape::Repeater(rp)))
+    }
+    _ => Ok(ParsedItem::Ignored),
+  }
+}
+
+#[inline(never)]
 fn parse_shape_item(c: &mut Cursor<'_>, limits: &Limits) -> Result<ParsedItem> {
+  c.skip_ws();
+  let obj_start = c.pos();
+  // Fast single-pass dispatch when `"ty"` is the first key (true for 100% of
+  // `tr`, `fl`, `st`, `gf`, `tm` items in standard Bodymovin/AE exports),
+  // avoiding `skip_value()` + `fork_at()` reparsing on every property.
+  if c.peek() == Some(b'{') {
+    let save = c.pos();
+    c.bump();
+    c.skip_ws();
+    if c.peek() == Some(b'"') {
+      let first_key = c.read_string_bytes()?;
+      if first_key == b"ty" {
+        c.skip_ws();
+        c.expect(b':')?;
+        c.skip_ws();
+        let s = c.read_string_bytes()?;
+        let mut tag = [0u8; 2];
+        if let (Some(&b0), b1) = (s.first(), s.get(1)) {
+          tag[0] = b0;
+          tag[1] = b1.copied().unwrap_or(0);
+        }
+        match &tag {
+          b"tr" => return finish_shape_tr(c, limits),
+          b"fl" => return finish_shape_fl(c, limits, obj_start),
+          b"st" => return finish_shape_st(c, limits, obj_start),
+          b"gf" => return finish_shape_gf(c, limits, obj_start),
+          b"tm" => return finish_shape_tm(c, limits),
+          _ => c.rewind(save),
+        }
+      } else {
+        c.rewind(save);
+      }
+    } else {
+      c.rewind(save);
+    }
+  }
+
   let mut ty: Option<[u8; 2]> = None;
   let mut hidden = false;
   let mut it_pos: Option<usize> = None;
@@ -1087,7 +1984,6 @@ fn parse_shape_item(c: &mut Cursor<'_>, limits: &Limits) -> Result<ParsedItem> {
   // limit up to a MINIMUM of 1.0 — absent or tiny ml means 1.0 (bevel
   // sharp corners), NOT the AE default of 4.
   let mut miter_limit = 0.0f32;
-  let obj_start = c.pos();
 
   let mut seen = SeenFields::default();
   let inline_group = for_each_field_until(c, |c, key| {
@@ -1122,7 +2018,7 @@ fn parse_shape_item(c: &mut Cursor<'_>, limits: &Limits) -> Result<ParsedItem> {
     }
     b"ks" => {
       if ty == Some(*b"sh") {
-        parsed_path = Some(parse_property(c, limits, |c| parse_path_value(c, limits))?);
+        parsed_path = Some(parse_prop_path(c, limits)?);
         ks_pos = None;
       } else {
         ks_pos = Some(c.pos());
@@ -1206,12 +2102,7 @@ fn parse_shape_item(c: &mut Cursor<'_>, limits: &Limits) -> Result<ParsedItem> {
       // Usually a plain number, but some exporters write it as an
       // animated-property object {"a":0,"k":4}; take the value at
       // frame 0 (animated miter limit is not a real-world case).
-      c.skip_ws();
-      if c.peek() == Some(b'{') {
-        miter_limit = parse_property(c, limits, parse_f32)?.eval(0.0);
-      } else {
-        miter_limit = parse_f32(c)?;
-      }
+      miter_limit = parse_miter_limit(c, limits)?;
     }
     _ => { c.skip_value()? },
     });
@@ -1230,21 +2121,6 @@ fn parse_shape_item(c: &mut Cursor<'_>, limits: &Limits) -> Result<ParsedItem> {
     return Ok(ParsedItem::Ignored);
   }
 
-  let prop_vec2 = |c: &Cursor<'_>, pos: Option<usize>, what: &'static str| -> Result<Property<Vec2>> {
-    let pos = pos.ok_or(Error::InvalidLottie { offset: obj_start, what })?;
-    parse_property(&mut c.fork_at(pos), limits, parse_vec2)
-  };
-  let prop_scalar = |c: &Cursor<'_>, pos: Option<usize>, default: f32| -> Result<Property<f32>> {
-    match pos {
-      Some(pos) => parse_property(&mut c.fork_at(pos), limits, parse_scalar),
-      None => Ok(Property::Static(default)),
-    }
-  };
-  // Match rlottie_2019's primitive direction dispatch: it only reads `d`
-  // after `ty`. Some Telegram patterns rely on the resulting winding to
-  // cut holes in a non-zero fill. Dash arrays keep their independent d_pos.
-  let direction_reversed = |c: &Cursor<'_>, pos: Option<usize>| -> bool { direction_after_type && pos.is_some_and(|p| parse_f32(&mut c.fork_at(p)).unwrap_or(1.0) == 3.0) };
-
   match &ty {
     b"gr" => Ok(it_pos.map_or(ParsedItem::Ignored, |pos| ParsedItem::Group { pos, inline: inline_group })),
     b"sh" => {
@@ -1255,257 +2131,45 @@ fn parse_shape_item(c: &mut Cursor<'_>, limits: &Limits) -> Result<ParsedItem> {
             offset: obj_start,
             what: "path shape missing ks",
           })?;
-          parse_property(&mut c.fork_at(ks_pos), limits, |c| parse_path_value(c, limits))?
+          parse_prop_path(&mut c.fork_at(ks_pos), limits)?
         }
       };
       Ok(ParsedItem::Shape(Shape::Path(PathShape { path })))
     }
-    b"rc" => Ok(ParsedItem::Shape(Shape::Rect(RectShape {
-      position: prop_vec2(c, p_pos, "rect missing p")?,
-      size: prop_vec2(c, s_pos, "rect missing s")?,
-      radius: prop_scalar(c, r_pos, 0.0)?,
-      reversed: direction_reversed(c, d_pos),
-    }))),
-    b"el" => Ok(ParsedItem::Shape(Shape::Ellipse(EllipseShape {
-      position: prop_vec2(c, p_pos, "ellipse missing p")?,
-      size: prop_vec2(c, s_pos, "ellipse missing s")?,
-      reversed: direction_reversed(c, d_pos),
-    }))),
-    b"fl" => {
-      let c_pos = c_pos.ok_or(Error::InvalidLottie {
-        offset: obj_start,
-        what: "fill missing color",
-      })?;
-      let color = parse_property(&mut c.fork_at(c_pos), limits, parse_color)?;
-      let opacity = prop_scalar(c, o_pos, 100.0)?;
-      // In a fill item, `r` is the fill rule (int), not a property.
-      let rule = match r_pos {
-        Some(pos) => {
-          if parse_f32(&mut c.fork_at(pos))? as i64 == 2 {
-            FillRule::EvenOdd
-          } else {
-            FillRule::NonZero
-          }
-        }
-        None => FillRule::NonZero,
-      };
-      Ok(ParsedItem::Shape(Shape::Fill(Fill { color, opacity, rule })))
-    }
-    b"tr" => {
-      // Group transform: rebuild from recorded field positions.
-      let mut tf = Transform::identity();
-      if let Some(pos) = a_pos {
-        tf.anchor = parse_property(&mut c.fork_at(pos), limits, parse_vec2)?;
-      }
-      if let Some(pos) = p_pos {
-        tf.position = parse_position(&mut c.fork_at(pos), limits)?;
-      }
-      if let Some(pos) = s_pos {
-        tf.scale = parse_property(&mut c.fork_at(pos), limits, parse_vec2)?;
-      }
-      if let Some(pos) = r_pos {
-        tf.rotation = parse_property(&mut c.fork_at(pos), limits, parse_scalar)?;
-      }
-      if let Some(pos) = o_pos {
-        tf.opacity = parse_property(&mut c.fork_at(pos), limits, parse_scalar)?;
-      }
-      Ok(ParsedItem::GroupTransform(tf))
-    }
-    b"st" => {
-      let c_pos = c_pos.ok_or(Error::InvalidLottie {
-        offset: obj_start,
-        what: "stroke missing color",
-      })?;
-      let w_pos = w_pos.ok_or(Error::InvalidLottie {
-        offset: obj_start,
-        what: "stroke missing width",
-      })?;
-      let color = parse_property(&mut c.fork_at(c_pos), limits, parse_color)?;
-      let width = parse_property(&mut c.fork_at(w_pos), limits, parse_scalar)?;
-      let opacity = prop_scalar(c, o_pos, 100.0)?;
-      let cap = match line_cap as i64 {
-        2 => Cap::Round,
-        3 => Cap::Square,
-        _ => Cap::Butt,
-      };
-      let join = match line_join as i64 {
-        2 => Join::Round,
-        3 => Join::Bevel,
-        _ => Join::Miter,
-      };
-      let miter_limit = miter_limit.max(1.0);
-      let dashes = match d_pos {
-        Some(pos) => parse_dashes(&mut c.fork_at(pos), limits)?,
-        None => Vec::new(),
-      };
-      Ok(ParsedItem::Shape(Shape::Stroke(c.alloc_box(Stroke {
-        color,
-        opacity,
-        width,
-        cap,
-        join,
+    _ => {
+      let f = ShapeItemDeferred {
+        p_pos,
+        s_pos,
+        r_pos,
+        c_pos,
+        o_pos,
+        a_pos,
+        w_pos,
+        e_pos,
+        g_pos,
+        d_pos,
+        pt_pos,
+        ir_pos,
+        or_pos,
+        is_pos,
+        os_pos,
+        h_pos,
+        tr_pos,
+        direction_after_type,
+        star_type,
+        grad_type,
+        trim_mode,
+        line_cap,
+        line_join,
         miter_limit,
-        dashes,
-      })?)))
+      };
+      build_shape_item_deferred(c, limits, obj_start, &ty, &f)
     }
-    b"gf" => {
-      let s_pos_ = s_pos.ok_or(Error::InvalidLottie {
-        offset: obj_start,
-        what: "gradient missing start",
-      })?;
-      let e_pos_ = e_pos.ok_or(Error::InvalidLottie {
-        offset: obj_start,
-        what: "gradient missing end",
-      })?;
-      let g_pos_ = g_pos.ok_or(Error::InvalidLottie {
-        offset: obj_start,
-        what: "gradient missing stops",
-      })?;
-      let start = parse_property(&mut c.fork_at(s_pos_), limits, parse_vec2)?;
-      let end = parse_property(&mut c.fork_at(e_pos_), limits, parse_vec2)?;
-      let (stops, color_count) = parse_gradient_stops(&mut c.fork_at(g_pos_), limits)?;
-      let opacity = prop_scalar(c, o_pos, 100.0)?;
-      let rule = match r_pos {
-        Some(pos) => {
-          if parse_f32(&mut c.fork_at(pos))? as i64 == 2 {
-            FillRule::EvenOdd
-          } else {
-            FillRule::NonZero
-          }
-        }
-        None => FillRule::NonZero,
-      };
-      let kind = if grad_type as i64 == 2 { GradientKind::Radial } else { GradientKind::Linear };
-      let highlight_len = prop_scalar(c, h_pos, 0.0)?;
-      let highlight_angle = prop_scalar(c, a_pos, 0.0)?;
-      Ok(ParsedItem::Shape(Shape::GradientFill(c.alloc_box(GradientFill {
-        kind,
-        start,
-        end,
-        highlight_len,
-        highlight_angle,
-        stops,
-        color_count,
-        opacity,
-        rule,
-      })?)))
-    }
-    b"tm" => {
-      let start = prop_scalar(c, s_pos, 0.0)?;
-      let end = match e_pos {
-        Some(pos) => parse_property(&mut c.fork_at(pos), limits, parse_scalar)?,
-        None => Property::Static(100.0),
-      };
-      let offset = prop_scalar(c, o_pos, 0.0)?;
-      let mode = if trim_mode as i64 == 2 { TrimMode::Individual } else { TrimMode::Simultaneous };
-      Ok(ParsedItem::Shape(Shape::Trim(c.alloc_box(Trim { start, end, offset, mode })?)))
-    }
-    b"gs" => {
-      let s_pos_ = s_pos.ok_or(Error::InvalidLottie {
-        offset: obj_start,
-        what: "gradient stroke missing start",
-      })?;
-      let e_pos_ = e_pos.ok_or(Error::InvalidLottie {
-        offset: obj_start,
-        what: "gradient stroke missing end",
-      })?;
-      let g_pos_ = g_pos.ok_or(Error::InvalidLottie {
-        offset: obj_start,
-        what: "gradient stroke missing stops",
-      })?;
-      let w_pos_ = w_pos.ok_or(Error::InvalidLottie {
-        offset: obj_start,
-        what: "gradient stroke missing width",
-      })?;
-      let start = parse_property(&mut c.fork_at(s_pos_), limits, parse_vec2)?;
-      let end = parse_property(&mut c.fork_at(e_pos_), limits, parse_vec2)?;
-      let (stops, color_count) = parse_gradient_stops(&mut c.fork_at(g_pos_), limits)?;
-      let width = parse_property(&mut c.fork_at(w_pos_), limits, parse_scalar)?;
-      let opacity = prop_scalar(c, o_pos, 100.0)?;
-      let cap = match line_cap as i64 {
-        2 => Cap::Round,
-        3 => Cap::Square,
-        _ => Cap::Butt,
-      };
-      let join = match line_join as i64 {
-        2 => Join::Round,
-        3 => Join::Bevel,
-        _ => Join::Miter,
-      };
-      let dashes = match d_pos {
-        Some(pos) => parse_dashes(&mut c.fork_at(pos), limits)?,
-        None => Vec::new(),
-      };
-      let kind = if grad_type as i64 == 2 { GradientKind::Radial } else { GradientKind::Linear };
-      let highlight_len = prop_scalar(c, h_pos, 0.0)?;
-      let highlight_angle = prop_scalar(c, a_pos, 0.0)?;
-      Ok(ParsedItem::Shape(Shape::GradientStroke(c.alloc_box(GradientStroke {
-        kind,
-        start,
-        end,
-        highlight_len,
-        highlight_angle,
-        stops,
-        color_count,
-        opacity,
-        width,
-        cap,
-        join,
-        miter_limit: miter_limit.max(1.0),
-        dashes,
-      })?)))
-    }
-    b"sr" => {
-      let prop_scalar_req = |pos: Option<usize>, default: f32| -> Result<Property<f32>> {
-        match pos {
-          Some(pos) => parse_property(&mut c.fork_at(pos), limits, parse_scalar),
-          None => Ok(Property::Static(default)),
-        }
-      };
-      let points = prop_scalar_req(pt_pos, 5.0)?;
-      if limits_check() && property_max_abs_f32(&points).is_some_and(|value| value > limits.max_polystar_points) {
-        return Err(Error::LimitExceeded(Limit::PolystarPoints));
-      }
-      Ok(ParsedItem::Shape(Shape::Polystar(c.alloc_box(PolystarShape {
-        star: star_type as i64 != 2,
-        reversed: direction_reversed(c, d_pos),
-        points,
-        position: prop_vec2(c, p_pos, "polystar missing p")?,
-        rotation: prop_scalar_req(r_pos, 0.0)?,
-        inner_radius: prop_scalar_req(ir_pos, 0.0)?,
-        outer_radius: prop_scalar_req(or_pos, 0.0)?,
-        inner_roundness: prop_scalar_req(is_pos, 0.0)?,
-        outer_roundness: prop_scalar_req(os_pos, 0.0)?,
-      })?)))
-    }
-    b"rd" => Ok(ParsedItem::Shape(Shape::RoundCorners(c.alloc_box(RoundCorners { radius: prop_scalar(c, r_pos, 0.0)? })?))),
-    b"rp" => {
-      let copies = match c_pos {
-        Some(pos) => parse_property(&mut c.fork_at(pos), limits, parse_scalar)?,
-        None => Property::Static(1.0),
-      };
-      if limits_check() && property_max_abs_f32(&copies).is_some_and(|copies| copies > limits.max_repeater_copies) {
-        return Err(Error::LimitExceeded(Limit::RepeaterCopies));
-      }
-      let offset = prop_scalar(c, o_pos, 0.0)?;
-      let (transform, start_opacity, end_opacity) = match tr_pos {
-        Some(pos) => parse_repeater_transform(&mut c.fork_at(pos), limits)?,
-        None => (Transform::identity(), Property::Static(100.0), Property::Static(100.0)),
-      };
-      Ok(ParsedItem::Shape(Shape::Repeater(c.alloc_box(Repeater {
-        copies,
-        offset,
-        transform,
-        start_opacity,
-        end_opacity,
-      })?)))
-    }
-    // rp/mm/... : later phases.
-    _ => Ok(ParsedItem::Ignored),
   }
 }
 
 /// Dash array on strokes: `[{n: "d"|"g"|"o", v: {a,k}}, ...]`.
+#[inline(never)]
 fn parse_dashes(c: &mut Cursor<'_>, limits: &Limits) -> Result<Vec<DashElement>> {
   let mut out = Vec::new();
   for_each_element(c, |c| {
@@ -1529,7 +2193,7 @@ fn parse_dashes(c: &mut Cursor<'_>, limits: &Limits) -> Result<Vec<DashElement>>
       if limits_check() && out.len() >= limits.max_dash_elements {
         return Err(Error::LimitExceeded(Limit::DashElements));
       }
-      let value = parse_property(&mut c.fork_at(pos), limits, parse_scalar)?;
+      let value = parse_prop_scalar(&mut c.fork_at(pos), limits)?;
       c.reserve(&mut out, 1)?;
       out.push(DashElement { value });
     }
@@ -1539,12 +2203,13 @@ fn parse_dashes(c: &mut Cursor<'_>, limits: &Limits) -> Result<Vec<DashElement>>
 }
 
 /// `g` object of a gradient: `{p: colorStopCount, k: {a, k: [floats]}}`.
+#[inline(never)]
 fn parse_gradient_stops(c: &mut Cursor<'_>, limits: &Limits) -> Result<(Property<FloatList>, usize)> {
   let mut count = 0usize;
   let mut stops: Option<Property<FloatList>> = None;
   parse_object_once!(c, |c, key| {
     b"p" => { count = parse_f32(c)? as usize; },
-    b"k" => { stops = Some(parse_property(c, limits, |c| parse_f32_list(c, limits.max_gradient_stop_values, Limit::GradientStopValues))?); },
+    b"k" => { stops = Some(parse_prop_grad_stops(c, limits)?); },
     _ => { c.skip_value()?; },
   })?;
   let stops = stops.ok_or_else(|| invalid(c, "gradient stops missing k"))?;
@@ -1561,6 +2226,7 @@ fn parse_gradient_stops(c: &mut Cursor<'_>, limits: &Limits) -> Result<(Property
 // Layers
 // ---------------------------------------------------------------------------
 
+#[inline(never)]
 fn parse_layer(
   c: &mut Cursor<'_>,
   limits: &Limits,
@@ -1753,9 +2419,12 @@ fn parse_layer(
     }
   }
   let time_remap = match (kind, time_remap_pos) {
-    (LayerKind::Precomp, Some(pos)) => Some(parse_property(&mut c.fork_at(pos), limits, parse_scalar)?),
+    (LayerKind::Precomp, Some(pos)) => Some(parse_prop_scalar(&mut c.fork_at(pos), limits)?),
     _ => None,
   };
+  let has_anchor_consumer = shapes
+    .iter()
+    .any(|s| matches!(s, Shape::Stroke(_) | Shape::GradientStroke(_) | Shape::RoundCorners(_)));
   let layer = Layer {
     color_override,
     kind,
@@ -1777,6 +2446,7 @@ fn parse_layer(
     solid,
     time_remap,
     auto_orient,
+    has_anchor_consumer,
   };
   Ok(layer)
 }
@@ -1854,7 +2524,9 @@ fn fitz_color(encoded: u32) -> Color {
   }
 }
 
-fn replace_source_color(color: &mut Color, replacements: &crate::compat::HashMap<u32, u32>) {
+#[cold]
+#[inline(never)]
+fn replace_source_color(color: &mut Color, replacements: &alloc::collections::BTreeMap<u32, u32>) {
   let key = fitz_key(*color);
   if let Some(replacement) = replacements.get(&key) {
     let alpha = color.a;
@@ -1863,7 +2535,9 @@ fn replace_source_color(color: &mut Color, replacements: &crate::compat::HashMap
   }
 }
 
-fn replace_gradient_colors(stops: &mut FloatList, color_count: usize, replacements: &crate::compat::HashMap<u32, u32>) {
+#[cold]
+#[inline(never)]
+fn replace_gradient_colors(stops: &mut FloatList, color_count: usize, replacements: &alloc::collections::BTreeMap<u32, u32>) {
   for stop in stops.0.chunks_exact_mut(4).take(color_count) {
     let mut color = Color {
       r: stop[1],
@@ -1878,7 +2552,7 @@ fn replace_gradient_colors(stops: &mut FloatList, color_count: usize, replacemen
   }
 }
 
-fn apply_source_colors_shapes(shapes: &mut [Shape], replacements: &crate::compat::HashMap<u32, u32>) {
+fn apply_source_colors_shapes(shapes: &mut [Shape], replacements: &alloc::collections::BTreeMap<u32, u32>) {
   for shape in shapes {
     match shape {
       Shape::Group(group) => apply_source_colors_shapes(&mut group.shapes, replacements),
@@ -1891,7 +2565,7 @@ fn apply_source_colors_shapes(shapes: &mut [Shape], replacements: &crate::compat
   }
 }
 
-fn apply_source_colors_layers(layers: &mut [Layer], replacements: &crate::compat::HashMap<u32, u32>) {
+fn apply_source_colors_layers(layers: &mut [Layer], replacements: &alloc::collections::BTreeMap<u32, u32>) {
   for layer in layers {
     apply_source_colors_shapes(&mut layer.shapes, replacements);
     if let Some((_, _, color)) = &mut layer.solid {
@@ -1900,20 +2574,21 @@ fn apply_source_colors_layers(layers: &mut [Layer], replacements: &crate::compat
   }
 }
 
-fn insert_color(c: &Cursor<'_>, lookup: &mut crate::compat::HashMap<u32, u32>, source: u32, target: u32) -> Result<()> {
+fn insert_color(c: &Cursor<'_>, lookup: &mut alloc::collections::BTreeMap<u32, u32>, source: u32, target: u32) -> Result<()> {
   if !lookup.contains_key(&source) {
     c.allocate(2 * (core::mem::size_of::<(u32, u32)>() + 1))?;
-    lookup.try_reserve(1).map_err(|_| Error::LimitExceeded(Limit::ParseMemory))?;
     lookup.insert(source, target);
   }
   Ok(())
 }
 
+#[cold]
+#[inline(never)]
 fn apply_source_colors(c: &Cursor<'_>, layers: &mut [Layer], assets: &mut [Asset], replacements: &[SourceColorReplacement]) -> Result<()> {
   if replacements.is_empty() {
     return Ok(());
   }
-  let mut lookup = crate::compat::HashMap::new();
+  let mut lookup = alloc::collections::BTreeMap::new();
   for replacement in replacements {
     insert_color(c, &mut lookup, replacement.source_color & 0x00ff_ffff, replacement.target_color)?;
   }
@@ -1924,7 +2599,9 @@ fn apply_source_colors(c: &Cursor<'_>, layers: &mut [Layer], assets: &mut [Asset
   Ok(())
 }
 
-fn replace_fitz_color(color: &mut Color, entries: &crate::compat::HashMap<u32, u32>) {
+#[cold]
+#[inline(never)]
+fn replace_fitz_color(color: &mut Color, entries: &alloc::collections::BTreeMap<u32, u32>) {
   let key = fitz_key(*color);
   if let Some(replacement) = entries.get(&key).copied().filter(|value| *value != 0) {
     let alpha = color.a;
@@ -1933,7 +2610,7 @@ fn replace_fitz_color(color: &mut Color, entries: &crate::compat::HashMap<u32, u
   }
 }
 
-fn apply_fitz_shapes(shapes: &mut [Shape], entries: &crate::compat::HashMap<u32, u32>) {
+fn apply_fitz_shapes(shapes: &mut [Shape], entries: &alloc::collections::BTreeMap<u32, u32>) {
   for shape in shapes {
     match shape {
       Shape::Group(group) => apply_fitz_shapes(&mut group.shapes, entries),
@@ -1944,7 +2621,7 @@ fn apply_fitz_shapes(shapes: &mut [Shape], entries: &crate::compat::HashMap<u32,
   }
 }
 
-fn apply_fitz_layers(layers: &mut [Layer], entries: &crate::compat::HashMap<u32, u32>) {
+fn apply_fitz_layers(layers: &mut [Layer], entries: &alloc::collections::BTreeMap<u32, u32>) {
   for layer in layers {
     apply_fitz_shapes(&mut layer.shapes, entries);
     if let Some((_, _, color)) = &mut layer.solid {
@@ -1953,8 +2630,10 @@ fn apply_fitz_layers(layers: &mut [Layer], entries: &crate::compat::HashMap<u32,
   }
 }
 
+#[cold]
+#[inline(never)]
 fn apply_fitz(c: &Cursor<'_>, layers: &mut [Layer], assets: &mut [Asset], entries: &[FitzEntry], index: usize) -> Result<()> {
-  let mut lookup = crate::compat::HashMap::new();
+  let mut lookup = alloc::collections::BTreeMap::new();
   for entry in entries {
     insert_color(c, &mut lookup, entry.original, entry.replacements.get(index).copied().unwrap_or(0))?;
   }
@@ -2027,7 +2706,7 @@ pub(crate) fn expanded_gradient_paints(comp: &Composition) -> Result<(usize, usi
     max_focal_radial_gradient_expansion: usize::MAX,
     ..Limits::default()
   };
-  let mut asset_by_id = crate::compat::HashMap::new();
+  let mut asset_by_id = alloc::collections::BTreeMap::new();
   for (index, asset) in comp.assets.iter().enumerate() {
     asset_by_id.entry(asset.id.as_str()).or_insert(index);
   }
@@ -2041,7 +2720,7 @@ pub(crate) fn expanded_gradient_paints(comp: &Composition) -> Result<(usize, usi
 // frame. Resolve missing IDs too, and preserve the old first-match behavior
 // for duplicate asset IDs. Indices remain valid when Composition is cloned.
 fn resolve_asset_references(layers: &mut [Layer], assets: &mut [Asset]) {
-  let mut by_id = crate::compat::HashMap::new();
+  let mut by_id = alloc::collections::BTreeMap::new();
   for (index, asset) in assets.iter().enumerate() {
     by_id.entry(asset.id.as_str()).or_insert(index);
   }
@@ -2057,7 +2736,7 @@ fn resolve_asset_references(layers: &mut [Layer], assets: &mut [Asset]) {
 }
 
 fn validate_precomp_expansion(layers: &[Layer], assets: &[Asset], limits: &Limits) -> Result<()> {
-  let mut asset_by_id = crate::compat::HashMap::new();
+  let mut asset_by_id = alloc::collections::BTreeMap::new();
   for (index, asset) in assets.iter().enumerate() {
     asset_by_id.entry(asset.id.as_str()).or_insert(index);
   }
@@ -2070,7 +2749,7 @@ fn validate_precomp_expansion(layers: &[Layer], assets: &[Asset], limits: &Limit
 fn layer_list_expansion<'a>(
   layers: &[Layer],
   assets: &'a [Asset],
-  asset_by_id: &crate::compat::HashMap<&'a str, usize>,
+  asset_by_id: &alloc::collections::BTreeMap<&'a str, usize>,
   memo: &mut [Option<ExpansionCost>],
   visiting: &mut [bool],
   limits: &Limits,
@@ -2091,7 +2770,7 @@ fn layer_list_expansion<'a>(
 fn asset_expansion<'a>(
   asset_index: usize,
   assets: &'a [Asset],
-  asset_by_id: &crate::compat::HashMap<&'a str, usize>,
+  asset_by_id: &alloc::collections::BTreeMap<&'a str, usize>,
   memo: &mut [Option<ExpansionCost>],
   visiting: &mut [bool],
   limits: &Limits,
@@ -2245,24 +2924,27 @@ fn parse_hex_color(raw: &[u8]) -> Option<Color> {
 
 /// Repeater `tr`: a normal transform plus `so`/`eo` copy-opacity ramps.
 #[allow(clippy::type_complexity)]
+#[inline(never)]
 fn parse_repeater_transform(c: &mut Cursor<'_>, limits: &Limits) -> Result<(Transform, Property<f32>, Property<f32>)> {
   let mut tf = Transform::identity();
   let mut so = Property::Static(100.0);
   let mut eo = Property::Static(100.0);
   parse_object_once!(c, |c, key| {
-    b"a" => { tf.anchor = parse_property(c, limits, parse_vec2)?; },
+    b"a" => { tf.anchor = parse_prop_vec2(c, limits)?; },
     b"p" => { tf.position = parse_position(c, limits)?; },
-    b"s" => { tf.scale = parse_property(c, limits, parse_vec2)?; },
-    b"r" => { tf.rotation = parse_property(c, limits, parse_scalar)?; },
-    b"o" => { tf.opacity = parse_property(c, limits, parse_scalar)?; },
-    b"so" => { so = parse_property(c, limits, parse_scalar)?; },
-    b"eo" => { eo = parse_property(c, limits, parse_scalar)?; },
+    b"s" => { tf.scale = parse_prop_vec2(c, limits)?; },
+    b"r" => { tf.rotation = parse_prop_scalar(c, limits)?; },
+    b"o" => { tf.opacity = parse_prop_scalar(c, limits)?; },
+    b"so" => { so = parse_prop_scalar(c, limits)?; },
+    b"eo" => { eo = parse_prop_scalar(c, limits)?; },
     _ => { c.skip_value()?; },
   })?;
+  tf.refresh_flags();
   Ok((tf, so, eo))
 }
 
 /// `masksProperties` array.
+#[inline(never)]
 fn parse_masks(c: &mut Cursor<'_>, limits: &Limits) -> Result<Vec<Mask>> {
   let mut out = Vec::new();
   for_each_element(c, |c| {
@@ -2296,12 +2978,12 @@ fn parse_masks(c: &mut Cursor<'_>, limits: &Limits) -> Result<Vec<Mask>> {
     if mode == b'n' {
       return Ok(());
     }
-    let path = parse_property(&mut c.fork_at(pt_pos), limits, |c| parse_path_value(c, limits))?;
+    let path = parse_prop_path(&mut c.fork_at(pt_pos), limits)?;
     if limits_check() && path_property_exceeds_points(&path, limits.max_mask_path_points) {
       return Err(Error::LimitExceeded(Limit::MaskPathPoints));
     }
     let opacity = match o_pos {
-      Some(pos) => parse_property(&mut c.fork_at(pos), limits, parse_scalar)?,
+      Some(pos) => parse_prop_scalar(&mut c.fork_at(pos), limits)?,
       None => Property::Static(100.0),
     };
     c.reserve(&mut out, 1)?;
@@ -2327,6 +3009,7 @@ fn path_property_exceeds_points(path: &Property<PathData>, max_points: usize) ->
 
 /// One entry of the top-level `assets` array. Only precomp assets (those
 /// with a `layers` list) are kept; image assets are ignored.
+#[inline(never)]
 fn parse_asset(
   c: &mut Cursor<'_>,
   limits: &Limits,

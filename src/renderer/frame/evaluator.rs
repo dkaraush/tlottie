@@ -3,6 +3,58 @@
 use super::*;
 use alloc::vec::Vec;
 
+pub(crate) struct DynRenderer<'a> {
+  pub(crate) inner: &'a mut dyn crate::renderer::frame::FrameRenderer,
+  pub(crate) check_inner_status: bool,
+}
+
+impl crate::renderer::frame::FrameRenderer for DynRenderer<'_> {
+  #[inline(always)]
+  fn status(&self) -> Result<()> {
+    if !self.check_inner_status {
+      return Ok(());
+    }
+    self.inner.status()
+  }
+
+  #[inline]
+  fn save_layer(&mut self) {
+    self.inner.save_layer();
+  }
+
+  #[inline]
+  fn save_alpha_layer(&mut self) {
+    self.inner.save_alpha_layer();
+  }
+
+  #[inline]
+  fn draw(&mut self, geometry: crate::renderer::frame::Geometry<'_>, paint: crate::renderer::frame::Paint<'_>) {
+    self.inner.draw(geometry, paint);
+  }
+
+  #[inline]
+  fn apply_mask(&mut self, geometry: crate::renderer::frame::Geometry<'_>, mode: u8, inverted: bool, opacity: u8, first: bool, last: bool) {
+    self.inner.apply_mask(geometry, mode, inverted, opacity, first, last);
+  }
+
+  #[inline]
+  fn end_layer(&mut self, composite: crate::renderer::frame::Composite) {
+    self.inner.end_layer(composite);
+  }
+
+  #[inline]
+  fn retains_geometry(&self, cache_key: u128) -> bool {
+    self.inner.retains_geometry(cache_key)
+  }
+
+  #[inline]
+  fn retention_token(&self) -> u64 {
+    self.inner.retention_token()
+  }
+}
+
+pub(crate) type ActiveRenderer<'a, 'b> = crate::renderer::frame::budget::GuardedRenderer<'a, DynRenderer<'b>>;
+
 pub(crate) struct ShapeWalker<'a> {
   pub(crate) scratch: &'a mut RenderScratch,
   pub(crate) frame: f32,
@@ -18,10 +70,17 @@ pub(crate) struct ShapeWalker<'a> {
   pub(crate) unbounded: bool,
 }
 
+const NO_SIDE_IDX: u32 = u32::MAX;
+
 /// A paint recorded during the walk. `range` indexes the geometry arena;
 /// contours are snapshotted only AFTER the whole walk, so path modifiers
 /// (trim) that appear later in the tree still affect earlier paints —
 /// rlottie mutates paths first and paints afterwards.
+///
+/// Gradient payloads and dash arrays live in `RenderScratch::pending_gradients`
+/// / `pending_dashes` indexed by `u32`, keeping `PendingJob` `Copy` and 56 B
+/// (down from 160 B with Drop glue).
+#[derive(Clone, Copy)]
 enum PendingPaint {
   Solid {
     rule: FillRule,
@@ -30,23 +89,22 @@ enum PendingPaint {
   },
   Gradient {
     rule: FillRule,
-    lut: GradientLut,
-    lut_id: u64,
-    map: GradientMap,
+    grad_idx: u32,
   },
   Stroke {
-    color: Option<Color>,
-    lut: Option<(GradientLut, u64, GradientMap)>,
+    color: Color,
+    grad_idx: u32,
     opacity: f32,
     hw: f32,
     cap: crate::stroke::Cap,
     join: crate::stroke::Join,
     miter_limit: f32,
-    pattern: Vec<f32>,
+    dash_idx: u32,
     dash_offset: f32,
   },
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct PendingJob {
   paint: PendingPaint,
   start: usize,
@@ -76,11 +134,358 @@ pub(crate) enum DrawJob {
 }
 
 impl ShapeWalker<'_> {
+  #[cfg(test)]
   pub(crate) fn walk_shapes(&mut self, shapes: &[Shape], m: Mat2x3, opacity: f32, depth: usize) -> Result<(Vec<(Contour, bool)>, Vec<PendingJob>)> {
     let mut arena: Vec<(Contour, bool)> = Vec::new();
     let mut pending: Vec<PendingJob> = Vec::new();
-    self.walk(shapes, m, opacity, depth, &mut arena, &mut pending)?;
+    self.scratch.pending_gradients.clear();
+    self.scratch.pending_dashes.clear();
+    let has_anchor_consumer = shapes
+      .iter()
+      .any(|s| matches!(s, Shape::Stroke(_) | Shape::GradientStroke(_) | Shape::RoundCorners(_)));
+    self.walk(shapes, m, opacity, depth, has_anchor_consumer, &mut arena, &mut pending)?;
     Ok((arena, pending))
+  }
+
+  /// Evaluates a shape tree and streams every materialized paint job in reverse
+  /// walk order. Returns the total flattened points charged during materialization
+  /// so coverage-backed layer replay can charge identical point budgets.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn walk_and_eval<'a, 'b>(
+    &mut self,
+    shapes: &[Shape],
+    has_anchor_consumer: bool,
+    m: Mat2x3,
+    opacity: f32,
+    arena: &mut Vec<(Contour, bool)>,
+    pending: &mut Vec<PendingJob>,
+    allow_src_key: bool,
+    recording: bool,
+    renderer: &mut ActiveRenderer<'a, 'b>,
+    mut on_job: impl FnMut(&mut ActiveRenderer<'a, 'b>, &mut RenderScratch, DrawJob, &[(Contour, bool)]) -> Result<()>,
+  ) -> Result<usize> {
+    use crate::renderer::frame::FrameRenderer as _;
+    arena.clear();
+    pending.clear();
+    self.scratch.pending_gradients.clear();
+    self.scratch.pending_dashes.clear();
+    self.walk(shapes, m, opacity, 0, has_anchor_consumer, arena, pending)?;
+    if pending.is_empty() {
+      renderer.status()?;
+      return Ok(0);
+    }
+    let clip_sig = {
+      let h = self.clip_sig();
+      (h.h1, h.h2)
+    };
+    let check_src = !recording && allow_src_key;
+    let mut total_points = 0usize;
+    for pj in pending.iter().rev() {
+      renderer.status()?;
+      let (job, pts) = self.materialize_fast(pj, arena, clip_sig, check_src, recording, renderer)?;
+      total_points = total_points.saturating_add(pts);
+      on_job(renderer, self.scratch, job, arena)?;
+    }
+    renderer.status()?;
+    Ok(total_points)
+  }
+
+  #[inline(never)]
+  fn clip_single_contour(&mut self, c: &Contour, bbox: BboxResult) -> Result<Vec<Contour>> {
+    let copy = self.pooled_copy(c);
+    Ok(alloc::vec![self.clip_all_owned_with_bbox(copy, bbox)?])
+  }
+
+  #[inline(never)]
+  fn clip_slice_contours(&mut self, slice: &[(Contour, bool)]) -> Result<Vec<Contour>> {
+    let mut v = Vec::with_capacity(slice.len());
+    for (c, _) in slice {
+      let copy = self.pooled_copy(c);
+      v.push(self.clip_all_owned(copy)?);
+    }
+    Ok(v)
+  }
+
+  #[inline(never)]
+  #[allow(clippy::too_many_arguments)]
+  fn materialize_fast(
+    &mut self,
+    pj: &PendingJob,
+    arena: &[(Contour, bool)],
+    clip_sig: (u64, u64),
+    check_src: bool,
+    recording: bool,
+    renderer: &ActiveRenderer<'_, '_>,
+  ) -> Result<(DrawJob, usize)> {
+    use crate::renderer::frame::FrameRenderer as _;
+    let retained = |key: u128| !recording && renderer.retains_geometry(key);
+    let slice = arena.get(pj.start..pj.end.min(arena.len())).unwrap_or(&[]);
+    let slice_points = slice.iter().fold(0usize, |n, (c, _)| n.saturating_add(c.points.len()));
+    self.scratch.budget.points(slice_points)?;
+    let job = match &pj.paint {
+      PendingPaint::Solid { rule, color, opacity } => {
+        if slice.len() == 1 {
+          let (key, clip_noop, bbox) = self.fill_key_single_and_clip_noop(clip_sig, &slice[0].0, *rule);
+          if clip_noop {
+            return Ok((
+              DrawJob::Solid {
+                key,
+                contours: Vec::new(),
+                borrowed: Some(pj.start),
+                rule: *rule,
+                color: *color,
+                opacity: *opacity,
+              },
+              slice_points,
+            ));
+          }
+          let contours = if retained(key) { Vec::new() } else { self.clip_single_contour(&slice[0].0, bbox)? };
+          DrawJob::Solid {
+            key,
+            contours,
+            borrowed: None,
+            rule: *rule,
+            color: *color,
+            opacity: *opacity,
+          }
+        } else {
+          let key = self.fill_key_with_sig(clip_sig, slice, *rule);
+          let contours = if retained(key) { Vec::new() } else { self.clip_slice_contours(slice)? };
+          DrawJob::Solid {
+            key,
+            contours,
+            borrowed: None,
+            rule: *rule,
+            color: *color,
+            opacity: *opacity,
+          }
+        }
+      }
+      PendingPaint::Gradient { rule, grad_idx } => {
+        if slice.len() == 1 {
+          let (key, clip_noop, bbox) = self.fill_key_single_and_clip_noop(clip_sig, &slice[0].0, *rule);
+          let (lut, lut_id, map) = &self.scratch.pending_gradients[*grad_idx as usize];
+          let src_key = Self::src_key_of(key, *lut_id, map);
+          let lut_c = lut.clone();
+          let map_c = map.clone();
+          if clip_noop {
+            return Ok((
+              DrawJob::Gradient {
+                key,
+                src_key,
+                contours: Vec::new(),
+                borrowed: Some(pj.start),
+                rule: *rule,
+                lut: lut_c,
+                map: map_c,
+              },
+              slice_points,
+            ));
+          }
+          let hit = (check_src && retained(src_key)) || retained(key);
+          let contours = if hit { Vec::new() } else { self.clip_single_contour(&slice[0].0, bbox)? };
+          DrawJob::Gradient {
+            key,
+            src_key,
+            contours,
+            borrowed: None,
+            rule: *rule,
+            lut: lut_c,
+            map: map_c,
+          }
+        } else {
+          let key = self.fill_key_with_sig(clip_sig, slice, *rule);
+          let (lut, lut_id, map) = &self.scratch.pending_gradients[*grad_idx as usize];
+          let src_key = Self::src_key_of(key, *lut_id, map);
+          let lut_c = lut.clone();
+          let map_c = map.clone();
+          let hit = (check_src && retained(src_key)) || retained(key);
+          let contours = if hit { Vec::new() } else { self.clip_slice_contours(slice)? };
+          DrawJob::Gradient {
+            key,
+            src_key,
+            contours,
+            borrowed: None,
+            rule: *rule,
+            lut: lut_c,
+            map: map_c,
+          }
+        }
+      }
+      PendingPaint::Stroke {
+        color,
+        grad_idx,
+        opacity,
+        hw,
+        cap,
+        join,
+        miter_limit,
+        dash_idx,
+        dash_offset,
+      } => {
+        let pattern: &[f32] = if *dash_idx == NO_SIDE_IDX {
+          &[]
+        } else {
+          self.scratch.pending_dashes.get(*dash_idx as usize).map_or(&[], Vec::as_slice)
+        };
+        let (stroke_key, solo_skip_clip) = if slice.len() == 1 {
+          let margin = *hw * miter_limit.max(1.5);
+          let (key, skip) = self.stroke_key_single_and_clip_noop(clip_sig, &slice[0].0, slice[0].1, *hw, *cap, *join, *miter_limit, pattern, *dash_offset, margin);
+          (key, Some(skip))
+        } else {
+          (self.stroke_key_with_sig(clip_sig, slice, *hw, *cap, *join, *miter_limit, pattern, *dash_offset), None)
+        };
+        let grad_info = if *grad_idx == NO_SIDE_IDX {
+          None
+        } else {
+          let (lut, lut_id, map) = &self.scratch.pending_gradients[*grad_idx as usize];
+          Some((lut.clone(), Self::src_key_of(stroke_key, *lut_id, map), map.clone()))
+        };
+        let hit = match &grad_info {
+          Some((_, src_key, _)) if check_src => retained(*src_key) || retained(stroke_key),
+          _ => retained(stroke_key),
+        };
+        if hit {
+          return Ok((
+            match grad_info {
+              Some((lut, src_key, map)) => DrawJob::Gradient {
+                key: stroke_key,
+                src_key,
+                contours: Vec::new(),
+                borrowed: None,
+                rule: FillRule::NonZero,
+                lut,
+                map,
+              },
+              None => DrawJob::Solid {
+                key: stroke_key,
+                contours: Vec::new(),
+                borrowed: None,
+                rule: FillRule::NonZero,
+                color: *color,
+                opacity: *opacity,
+              },
+            },
+            slice_points,
+          ));
+        }
+        let contours = self.stroke_slice(slice, *hw, *cap, *join, *miter_limit, *dash_idx, *dash_offset, solo_skip_clip)?;
+        match grad_info {
+          Some((lut, src_key, map)) => DrawJob::Gradient {
+            key: stroke_key,
+            src_key,
+            contours,
+            borrowed: None,
+            rule: FillRule::NonZero,
+            lut,
+            map,
+          },
+          None => DrawJob::Solid {
+            key: stroke_key,
+            contours,
+            borrowed: None,
+            rule: FillRule::NonZero,
+            color: *color,
+            opacity: *opacity,
+          },
+        }
+      }
+    };
+    Ok((job, slice_points))
+  }
+
+  #[cold]
+  #[inline(never)]
+  #[allow(clippy::too_many_arguments)]
+  fn stroke_dashed_contour(
+    &mut self,
+    contour: &Contour,
+    closed: bool,
+    dash_idx: u32,
+    dash_offset: f32,
+    hw: f32,
+    cap: crate::stroke::Cap,
+    join: crate::stroke::Join,
+    miter_limit: f32,
+    target: &mut Vec<Contour>,
+  ) -> Result<()> {
+    let dashed = {
+      let pat = self.scratch.pending_dashes.get(dash_idx as usize).map_or(&[][..], Vec::as_slice);
+      crate::geometry::dash_polyline_bounded(&contour.points, &contour.anchors, closed, pat, dash_offset, &self.scratch.budget)?
+    };
+    for (piece, piece_anchors) in dashed {
+      stroke_polyline(
+        &piece,
+        &piece_anchors,
+        false,
+        hw,
+        cap,
+        join,
+        miter_limit,
+        &mut self.scratch.pts_pool,
+        &mut self.scratch.stroke_segments,
+        &mut self.scratch.stroke_anchors,
+        target,
+        false,
+        &self.scratch.budget,
+      )?;
+    }
+    Ok(())
+  }
+
+  #[inline(never)]
+  #[allow(clippy::too_many_arguments)]
+  fn stroke_slice(
+    &mut self,
+    slice: &[(Contour, bool)],
+    hw: f32,
+    cap: crate::stroke::Cap,
+    join: crate::stroke::Join,
+    miter_limit: f32,
+    dash_idx: u32,
+    dash_offset: f32,
+    solo_skip_clip: Option<bool>,
+  ) -> Result<Vec<Contour>> {
+    let has_dashes = dash_idx != NO_SIDE_IDX && self.scratch.pending_dashes.get(dash_idx as usize).is_some_and(|p| !p.is_empty());
+    let solo = slice.len() == 1 && !has_dashes;
+    let mut contours: Vec<Contour> = Vec::new();
+    let mut pieces: Vec<Contour> = Vec::new();
+    for (contour, closed) in slice {
+      let skip_clip = solo_skip_clip.unwrap_or_else(|| {
+        let margin = hw * miter_limit.max(1.5);
+        self.contour_clip_is_noop_inflated(contour, margin)
+      });
+      pieces.clear();
+      {
+        let target = if skip_clip { &mut contours } else { &mut pieces };
+        if !has_dashes {
+          stroke_polyline(
+            &contour.points,
+            &contour.anchors,
+            *closed,
+            hw,
+            cap,
+            join,
+            miter_limit,
+            &mut self.scratch.pts_pool,
+            &mut self.scratch.stroke_segments,
+            &mut self.scratch.stroke_anchors,
+            target,
+            solo,
+            &self.scratch.budget,
+          )?;
+        } else {
+          self.stroke_dashed_contour(contour, *closed, dash_idx, dash_offset, hw, cap, join, miter_limit, target)?;
+        }
+      }
+      if !skip_clip {
+        for p in pieces.drain(..) {
+          let clipped = self.clip_all_owned(p)?;
+          contours.push(clipped);
+        }
+      }
+    }
+    Ok(contours)
   }
 
   #[cfg(test)]
@@ -164,6 +569,7 @@ impl ShapeWalker<'_> {
     true
   }
 
+  #[cfg(test)]
   pub(crate) fn materialize(&mut self, pj: &PendingJob, arena: &[(Contour, bool)], retained: &impl Fn(u128) -> bool) -> Result<DrawJob> {
     let slice = arena.get(pj.start..pj.end.min(arena.len())).unwrap_or(&[]);
     let slice_points = slice.iter().fold(0usize, |n, (c, _)| n.saturating_add(c.points.len()));
@@ -191,9 +597,12 @@ impl ShapeWalker<'_> {
           opacity: *opacity,
         }
       }
-      PendingPaint::Gradient { rule, lut, lut_id, map } => {
+      PendingPaint::Gradient { rule, grad_idx } => {
         let key = self.fill_key(slice, *rule);
+        let (lut, lut_id, map) = &self.scratch.pending_gradients[*grad_idx as usize];
         let src_key = Self::src_key_of(key, *lut_id, map);
+        let lut_c = lut.clone();
+        let map_c = map.clone();
         let hit = retained(key);
         let borrowed = (!hit && slice.len() == 1 && self.clip_is_noop(&slice[0].0)).then_some(pj.start);
         DrawJob::Gradient {
@@ -211,65 +620,70 @@ impl ShapeWalker<'_> {
           },
           borrowed,
           rule: *rule,
-          lut: lut.clone(),
-          map: map.clone(),
+          lut: lut_c,
+          map: map_c,
         }
       }
       PendingPaint::Stroke {
         color,
-        lut,
+        grad_idx,
         opacity,
         hw,
         cap,
         join,
         miter_limit,
-        pattern,
+        dash_idx,
         dash_offset,
       } => {
+        let pattern: &[f32] = if *dash_idx == NO_SIDE_IDX {
+          &[]
+        } else {
+          self.scratch.pending_dashes.get(*dash_idx as usize).map_or(&[], Vec::as_slice)
+        };
         let stroke_key = self.stroke_key(slice, *hw, *cap, *join, *miter_limit, pattern, *dash_offset);
-        let gradient_keys = lut.as_ref().map(|(_, lut_id, map)| Self::src_key_of(stroke_key, *lut_id, map));
+        let grad_info = if *grad_idx == NO_SIDE_IDX {
+          None
+        } else {
+          let (lut, lut_id, map) = &self.scratch.pending_gradients[*grad_idx as usize];
+          Some((lut.clone(), Self::src_key_of(stroke_key, *lut_id, map), map.clone()))
+        };
         let hit = retained(stroke_key);
         if hit {
           // Hit: coverage replays from the cache — skip dashing,
           // stroking and clipping wholesale (measured 12-13% of
           // 64px frames spent stroking geometry whose coverage
           // was already cached).
-          return Ok(match lut {
-            Some((lut, _lut_id, map)) => DrawJob::Gradient {
+          return Ok(match grad_info {
+            Some((lut, src_key, map)) => DrawJob::Gradient {
               key: stroke_key,
-              src_key: gradient_keys.unwrap_or(stroke_key),
+              src_key,
               contours: Vec::new(),
               borrowed: None,
               rule: FillRule::NonZero,
-              lut: lut.clone(),
-              map: map.clone(),
+              lut,
+              map,
             },
             None => DrawJob::Solid {
               key: stroke_key,
               contours: Vec::new(),
               borrowed: None,
               rule: FillRule::NonZero,
-              color: color.unwrap_or(Color::BLACK),
+              color: *color,
               opacity: *opacity,
             },
           });
         }
-        let solo = slice.len() == 1 && pattern.is_empty();
+        let has_dashes = !pattern.is_empty();
+        let solo = slice.len() == 1 && !has_dashes;
         let mut contours: Vec<Contour> = Vec::new();
         let mut pieces: Vec<Contour> = Vec::new();
         for (contour, closed) in slice {
-          // Every stroke emission (segment rect, join wedge or
-          // miter tip, cap) stays within hw·max(miter_limit, √2)
-          // of the source polyline, so ONE inflated-bbox test on
-          // the source proves every piece clip-free — replacing
-          // thousands of per-piece bbox scans (measured 12% of
-          // stroke-heavy 64px frames).
           let margin = hw * miter_limit.max(1.5);
           let skip_clip = self.contour_clip_is_noop_inflated(contour, margin);
           pieces.clear();
           {
             let target = if skip_clip { &mut contours } else { &mut pieces };
-            if pattern.is_empty() {
+            if !has_dashes {
               stroke_polyline(
                 &contour.points,
                 &contour.anchors,
@@ -280,12 +694,17 @@ impl ShapeWalker<'_> {
                 *miter_limit,
                 &mut self.scratch.pts_pool,
                 &mut self.scratch.stroke_segments,
+                &mut self.scratch.stroke_anchors,
                 target,
                 solo,
                 &self.scratch.budget,
               )?;
             } else {
-              for (piece, piece_anchors) in crate::geometry::dash_polyline_bounded(&contour.points, &contour.anchors, *closed, pattern, *dash_offset, &self.scratch.budget)? {
+              let dashed = {
+                let pat = self.scratch.pending_dashes.get(*dash_idx as usize).map_or(&[][..], Vec::as_slice);
+                crate::geometry::dash_polyline_bounded(&contour.points, &contour.anchors, *closed, pat, *dash_offset, &self.scratch.budget)?
+              };
+              for (piece, piece_anchors) in dashed {
                 stroke_polyline(
                   &piece,
                   &piece_anchors,
@@ -296,6 +715,7 @@ impl ShapeWalker<'_> {
                   *miter_limit,
                   &mut self.scratch.pts_pool,
                   &mut self.scratch.stroke_segments,
+                  &mut self.scratch.stroke_anchors,
                   target,
                   false,
                   &self.scratch.budget,
@@ -310,22 +730,22 @@ impl ShapeWalker<'_> {
             }
           }
         }
-        match lut {
-          Some((lut, _lut_id, map)) => DrawJob::Gradient {
+        match grad_info {
+          Some((lut, src_key, map)) => DrawJob::Gradient {
             key: stroke_key,
-            src_key: gradient_keys.unwrap_or(stroke_key),
+            src_key,
             contours,
             borrowed: None,
             rule: FillRule::NonZero,
-            lut: lut.clone(),
-            map: map.clone(),
+            lut,
+            map,
           },
           None => DrawJob::Solid {
             key: stroke_key,
             contours,
             borrowed: None,
             rule: FillRule::NonZero,
-            color: color.unwrap_or(Color::BLACK),
+            color: *color,
             opacity: *opacity,
           },
         }
@@ -333,42 +753,228 @@ impl ShapeWalker<'_> {
     })
   }
 
+  #[inline]
+  fn flatten_and_push_path(&mut self, data: &crate::model::PathData, m: &Mat2x3, closed: bool, scope_need_anchors: bool, arena: &mut Vec<(Contour, bool)>) -> Result<()> {
+    let reserved = self.scratch.budget.path(data, m, self.curve_tolerance)?;
+    let contour = self.scratch.take_contour();
+    let contour = if scope_need_anchors {
+      flatten_path_reusing_opt::<true>(data, m, self.curve_tolerance, contour)
+    } else {
+      flatten_path_reusing_opt::<false>(data, m, self.curve_tolerance, contour)
+    };
+    self.scratch.budget.finish_expansion(reserved, contour.points.len());
+    arena.push((contour, closed));
+    Ok(())
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn walk_polystar(&mut self, ps: &crate::model::PolystarShape, m: &Mat2x3, scope_need_anchors: bool, arena: &mut Vec<(Contour, bool)>) -> Result<()> {
+    let points = ps.points.eval(self.frame);
+    if !points.is_finite() || points.abs() > crate::Limits::default().max_polystar_points {
+      return Err(crate::Error::LimitExceeded(crate::Limit::PolystarPoints));
+    }
+    let data = polystar_path(
+      ps.star,
+      ps.reversed,
+      points,
+      ps.position.eval(self.frame),
+      ps.rotation.eval(self.frame),
+      ps.inner_radius.eval(self.frame),
+      ps.outer_radius.eval(self.frame),
+      ps.inner_roundness.eval(self.frame),
+      ps.outer_roundness.eval(self.frame),
+    );
+    self.flatten_and_push_path(&data, m, true, scope_need_anchors, arena)
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn walk_round_corners(&mut self, rc: &crate::model::RoundCorners, m: &Mat2x3, scope_start: usize, arena: &mut [(Contour, bool)]) -> Result<()> {
+    let radius = rc.radius.eval(self.frame);
+    let det = (m.a * m.d - m.b * m.c).abs();
+    let radius = radius * det.sqrt();
+    if radius > 0.0 {
+      if let Some(range) = arena.get_mut(scope_start..) {
+        for (contour, closed) in range {
+          self.scratch.budget.points(contour.points.len().saturating_mul(4).saturating_add(4))?;
+          *contour = round_polyline_corners(contour, *closed, radius);
+        }
+      }
+    }
+    Ok(())
+  }
+
+  #[inline(never)]
+  #[allow(clippy::too_many_arguments)]
+  fn walk_repeater(
+    &mut self,
+    rp: &crate::model::Repeater,
+    shapes: &[Shape],
+    shape_idx: usize,
+    m: Mat2x3,
+    scope_start: usize,
+    jobs_start: usize,
+    arena: &mut Vec<(Contour, bool)>,
+    pending: &mut Vec<PendingJob>,
+  ) -> Result<()> {
+    let copies = rp.copies.eval(self.frame);
+    if !copies.is_finite() || copies > crate::Limits::default().max_repeater_copies {
+      return Err(crate::Error::LimitExceeded(crate::Limit::RepeaterCopies));
+    }
+    let copies = copies.max(0.0) as usize;
+    let has_later_non_repeater = shapes.get(shape_idx + 1..).is_some_and(|rest| rest.iter().any(|s| !matches!(s, Shape::Repeater(_))));
+    if copies <= 1 || (!has_later_non_repeater && self.is_identity_opaque_repeater(rp, pending, jobs_start)) {
+      return Ok(());
+    }
+    let base_contours = arena.len() - scope_start;
+    let points = arena.iter().skip(scope_start).fold(0usize, |n, (c, _)| n.saturating_add(c.points.len().max(c.anchors.len())));
+    self.scratch.budget.points(points.saturating_mul(copies))?;
+    self.scratch.budget.points(base_contours.saturating_mul(copies).saturating_mul(8))?;
+    let base_jobs = pending.len().saturating_sub(jobs_start);
+    if jobs_start.saturating_add(base_jobs.saturating_mul(copies)) > crate::Limits::default().max_paints_per_layer {
+      return Err(crate::Error::LimitExceeded(crate::Limit::PaintsPerLayer));
+    }
+    self.apply_repeater(rp, m, arena, pending, scope_start, jobs_start);
+    Ok(())
+  }
+
+  #[inline(never)]
+  #[allow(clippy::too_many_arguments)]
+  fn eval_pending_gradient(
+    &mut self,
+    m: &Mat2x3,
+    kind: GradientKind,
+    start: &crate::property::Property<Vec2>,
+    end: &crate::property::Property<Vec2>,
+    stops: &crate::property::Property<FloatList>,
+    color_count: usize,
+    highlight_len: &crate::property::Property<f32>,
+    highlight_angle: &crate::property::Property<f32>,
+    paint_opacity: f32,
+  ) -> Result<u32> {
+    let start_p = start.eval(self.frame);
+    let end_p = end.eval(self.frame);
+    let inv = m.tangent_at(start_p).inverse();
+    let lut_res = if let Some(stops) = stops.as_static() {
+      self.scratch.lut_for(stops, color_count, paint_opacity)
+    } else {
+      let mut float_buf = core::mem::take(&mut self.scratch.float_buf);
+      let s = stops.eval_ref(self.frame, &mut float_buf, lerp_float_list_into);
+      let r = self.scratch.lut_for(s, color_count, paint_opacity);
+      if float_buf.0.capacity() <= 4096 {
+        self.scratch.float_buf = float_buf;
+      }
+      r
+    };
+    let (lut, lut_id) = lut_res?;
+    let map = match kind {
+      GradientKind::Linear => linear_map(start_p, end_p, inv),
+      GradientKind::Radial => radial_map(start_p, end_p, inv, highlight_len.eval(self.frame), highlight_angle.eval(self.frame)),
+    };
+    let grad_idx = self.scratch.pending_gradients.len() as u32;
+    self.scratch.pending_gradients.push((lut, lut_id, map));
+    Ok(grad_idx)
+  }
+
+  #[inline(never)]
+  fn push_dash_pattern(&mut self, dashes: &[DashElement], scale: f32) -> (u32, f32) {
+    let (pattern, dash_offset) = self.dash_pattern(dashes, scale);
+    if pattern.is_empty() {
+      (NO_SIDE_IDX, dash_offset)
+    } else {
+      let idx = self.scratch.pending_dashes.len() as u32;
+      self.scratch.pending_dashes.push(pattern);
+      (idx, dash_offset)
+    }
+  }
+
+  #[inline(never)]
+  fn walk_gradient_stroke(
+    &mut self,
+    gs: &crate::model::GradientStroke,
+    m: &Mat2x3,
+    opacity: f32,
+    scope_start: usize,
+    arena_len: usize,
+    pending: &mut Vec<PendingJob>,
+  ) -> Result<()> {
+    if arena_len == scope_start {
+      return Ok(());
+    }
+    let stroke_opacity = (gs.opacity.eval(self.frame) / 100.0).clamp(0.0, 1.0);
+    let paint_opacity = opacity * stroke_opacity;
+    if opacity_byte(paint_opacity) == 0 {
+      return Ok(());
+    }
+    let width = gs.width.eval(self.frame);
+    let scale = stroke_scale(m);
+    let hw = 0.5 * width * scale;
+    if hw <= 0.0 || !hw.is_finite() {
+      return Ok(());
+    }
+    let grad_idx = self.eval_pending_gradient(m, gs.kind, &gs.start, &gs.end, &gs.stops, gs.color_count, &gs.highlight_len, &gs.highlight_angle, paint_opacity)?;
+    let (dash_idx, dash_offset) = if gs.dashes.len() <= 1 {
+      (NO_SIDE_IDX, 0.0)
+    } else {
+      self.push_dash_pattern(&gs.dashes, scale)
+    };
+    pending.push(PendingJob {
+      paint: PendingPaint::Stroke {
+        color: Color::BLACK,
+        grad_idx,
+        opacity: paint_opacity,
+        hw,
+        cap: gs.cap,
+        join: gs.join,
+        miter_limit: gs.miter_limit,
+        dash_idx,
+        dash_offset,
+      },
+      start: scope_start,
+      end: arena_len,
+    });
+    Ok(())
+  }
+
   /// Forward pass. Geometry goes into `arena` (device space, unclipped);
   /// paints record their scope's arena range; trims mutate the arena
   /// range of their scope eagerly.
   #[allow(clippy::too_many_arguments)]
-  fn walk(&mut self, shapes: &[Shape], m: Mat2x3, opacity: f32, depth: usize, arena: &mut Vec<(Contour, bool)>, pending: &mut Vec<PendingJob>) -> Result<()> {
+  fn walk(&mut self, shapes: &[Shape], m: Mat2x3, opacity: f32, depth: usize, scope_need_anchors: bool, arena: &mut Vec<(Contour, bool)>, pending: &mut Vec<PendingJob>) -> Result<()> {
     if depth > MAX_RENDER_DEPTH {
       return Err(crate::Error::LimitExceeded(crate::Limit::NestingDepth));
     }
     let scope_start = arena.len();
     let jobs_start = pending.len();
+    let max_paints = crate::Limits::default().max_paints_per_layer;
+    let max_shapes = crate::Limits::default().max_shapes_per_layer;
     for (shape_idx, shape) in shapes.iter().enumerate() {
-      if pending.len() >= crate::Limits::default().max_paints_per_layer || arena.len() >= crate::Limits::default().max_shapes_per_layer {
+      if pending.len() >= max_paints || arena.len() >= max_shapes {
         return Err(crate::Error::LimitExceeded(crate::Limit::RenderGeometry));
       }
       match shape {
         Shape::Group(g) => {
-          let (gm, gop) = transform_at(&g.transform, self.frame);
-          let child_m = m.concat(gm);
-          self.walk(&g.shapes, child_m, opacity * gop, depth + 1, arena, pending)?;
+          let child_anchors = scope_need_anchors || g.has_anchor_consumer;
+          if g.transform.is_static_identity {
+            self.walk(&g.shapes, m, opacity, depth + 1, child_anchors, arena, pending)?;
+          } else {
+            let (gm, gop) = transform_at(&g.transform, self.frame);
+            let child_m = m.concat(gm);
+            self.walk(&g.shapes, child_m, opacity * gop, depth + 1, child_anchors, arena, pending)?;
+          }
         }
         Shape::Path(p) => {
-          if let Some(data) = p.path.static_value() {
-            let reserved = self.scratch.budget.path(&data, &m, self.curve_tolerance)?;
-            let closed = data.closed;
-            let contour = self.scratch.take_contour();
-            let contour = flatten_path_reusing(data, &m, self.curve_tolerance, contour);
-            self.scratch.budget.finish_expansion(reserved, contour.points.len());
-            arena.push((contour, closed));
+          if let Some(data) = p.path.as_static() {
+            self.flatten_and_push_path(data, &m, data.closed, scope_need_anchors, arena)?;
           } else {
-            let data = p.path.eval(self.frame);
-            let reserved = self.scratch.budget.path(&data, &m, self.curve_tolerance)?;
-            let closed = data.closed;
-            let contour = self.scratch.take_contour();
-            let contour = flatten_path_reusing(&data, &m, self.curve_tolerance, contour);
-            self.scratch.budget.finish_expansion(reserved, contour.points.len());
-            arena.push((contour, closed));
+            let mut path_buf = core::mem::take(&mut self.scratch.path_buf);
+            let data = p.path.eval_ref(self.frame, &mut path_buf, lerp_path_data_into);
+            let res = self.flatten_and_push_path(data, &m, data.closed, scope_need_anchors, arena);
+            if path_buf.vertices.capacity() <= 4096 && path_buf.in_tangents.capacity() <= 4096 && path_buf.out_tangents.capacity() <= 4096 {
+              self.scratch.path_buf = path_buf;
+            }
+            res?;
           }
         }
         Shape::Rect(r) => {
@@ -376,82 +982,42 @@ impl ShapeWalker<'_> {
           let size = r.size.eval(self.frame);
           let radius = r.radius.eval(self.frame);
           self.scratch.budget.points(if radius <= 0.0 { 4 } else { 1024 })?;
-          arena.push((rect_contour(pos, size, radius, r.reversed, &m, self.curve_tolerance), true));
+          let contour = self.scratch.take_contour();
+          let contour = if scope_need_anchors {
+            rect_contour_reusing::<true>(pos, size, radius, r.reversed, &m, self.curve_tolerance, contour)
+          } else {
+            rect_contour_reusing::<false>(pos, size, radius, r.reversed, &m, self.curve_tolerance, contour)
+          };
+          arena.push((contour, true));
         }
         Shape::Ellipse(e) => {
           let pos = e.position.eval(self.frame);
           let size = e.size.eval(self.frame);
           self.scratch.budget.points(512)?;
-          arena.push((ellipse_contour(pos, size, e.reversed, &m, self.curve_tolerance), true));
-        }
-        Shape::Polystar(ps) => {
-          let points = ps.points.eval(self.frame);
-          if !points.is_finite() || points.abs() > crate::Limits::default().max_polystar_points {
-            return Err(crate::Error::LimitExceeded(crate::Limit::PolystarPoints));
-          }
-          let data = polystar_path(
-            ps.star,
-            ps.reversed,
-            ps.points.eval(self.frame),
-            ps.position.eval(self.frame),
-            ps.rotation.eval(self.frame),
-            ps.inner_radius.eval(self.frame),
-            ps.outer_radius.eval(self.frame),
-            ps.inner_roundness.eval(self.frame),
-            ps.outer_roundness.eval(self.frame),
-          );
-          let reserved = self.scratch.budget.path(&data, &m, self.curve_tolerance)?;
           let contour = self.scratch.take_contour();
-          let contour = flatten_path_reusing(&data, &m, self.curve_tolerance, contour);
-          self.scratch.budget.finish_expansion(reserved, contour.points.len());
+          let contour = if scope_need_anchors {
+            ellipse_contour_reusing::<true>(pos, size, e.reversed, &m, self.curve_tolerance, contour)
+          } else {
+            ellipse_contour_reusing::<false>(pos, size, e.reversed, &m, self.curve_tolerance, contour)
+          };
           arena.push((contour, true));
         }
+        Shape::Polystar(ps) => {
+          self.walk_polystar(ps, &m, scope_need_anchors, arena)?;
+        }
         Shape::RoundCorners(rc) => {
-          let radius = rc.radius.eval(self.frame);
-          let det = (m.a * m.d - m.b * m.c).abs();
-          let radius = radius * det.sqrt();
-          if radius > 0.0 {
-            if let Some(range) = arena.get_mut(scope_start..) {
-              for (contour, closed) in range {
-                self.scratch.budget.points(contour.points.len().saturating_mul(4).saturating_add(4))?;
-                *contour = round_polyline_corners(contour, *closed, radius);
-              }
-            }
-          }
+          self.walk_round_corners(rc, &m, scope_start, arena)?;
         }
         Shape::Trim(tr) => {
           self.apply_trim(tr, arena, pending, scope_start)?;
         }
         Shape::Repeater(rp) => {
-          let copies = rp.copies.eval(self.frame);
-          if !copies.is_finite() || copies > crate::Limits::default().max_repeater_copies {
-            return Err(crate::Error::LimitExceeded(crate::Limit::RepeaterCopies));
-          }
-          let copies = copies.max(0.0) as usize;
-          let has_later_non_repeater = shapes.get(shape_idx + 1..).is_some_and(|rest| rest.iter().any(|s| !matches!(s, Shape::Repeater(_))));
-          if copies <= 1 || (!has_later_non_repeater && self.is_identity_opaque_repeater(rp, pending, jobs_start)) {
-            continue;
-          }
-          let base_contours = arena.len() - scope_start;
-          // `apply_repeater` clones BOTH lists per copy, and they can differ
-          // in length (a collapsed trim empties `points`), so charge the
-          // longer one rather than assuming the point count covers the clone.
-          let points = arena.iter().skip(scope_start).fold(0usize, |n, (c, _)| n.saturating_add(c.points.len().max(c.anchors.len())));
-          self.scratch.budget.points(points.saturating_mul(copies))?;
-          // Every copied arena entry also carries a fixed `Contour` footprint
-          // (two Vec headers + linearization cache, ~64 bytes = 8 point slots)
-          // even when its point list is empty (authored 0-vertex paths or
-          // trim-cleared geometry), which would otherwise let a parser-legal
-          // 10k-contour scope × 64 copies balloon the arena to tens of MB
-          // before the next check fires.
-          self.scratch.budget.points(base_contours.saturating_mul(copies).saturating_mul(8))?;
-          let base_jobs = pending.len().saturating_sub(jobs_start);
-          if jobs_start.saturating_add(base_jobs.saturating_mul(copies)) > crate::Limits::default().max_paints_per_layer {
-            return Err(crate::Error::LimitExceeded(crate::Limit::PaintsPerLayer));
-          }
-          self.apply_repeater(rp, m, arena, pending, scope_start, jobs_start);
+          self.walk_repeater(rp, shapes, shape_idx, m, scope_start, jobs_start, arena, pending)?;
         }
         Shape::Fill(f) => {
+          if arena.len() == scope_start {
+            continue;
+          }
           let color = self.color_override.unwrap_or_else(|| f.color.eval(self.frame));
           let fill_opacity = (f.opacity.eval(self.frame) / 100.0).clamp(0.0, 1.0);
           let paint_opacity = opacity * fill_opacity;
@@ -465,43 +1031,29 @@ impl ShapeWalker<'_> {
               opacity: paint_opacity,
             },
             start: scope_start,
-            // rlottie: a paint covers only geometry that
-            // precedes it in the walk (verified: a fill/stroke
-            // listed before a path or nested group does NOT
-            // paint that later geometry).
-            end: arena.len(), // resolved at scope end
+            end: arena.len(),
           });
         }
         Shape::GradientFill(gf) => {
-          // Gradient geometry stays in local space; pixels are
-          // pulled back through the inverse CTM at fill time. The
-          // samplers are affine: under the perspective of a 3D layer
-          // they use its tangent at the gradient's start.
+          if arena.len() == scope_start {
+            continue;
+          }
           let fill_opacity = (gf.opacity.eval(self.frame) / 100.0).clamp(0.0, 1.0);
           let paint_opacity = opacity * fill_opacity;
           if opacity_byte(paint_opacity) == 0 {
             continue;
           }
-          let start_p = gf.start.eval(self.frame);
-          let end_p = gf.end.eval(self.frame);
-          let inv = m.tangent_at(start_p).inverse();
-          let stops = gf.stops.eval(self.frame);
-          let (lut, lut_id) = self.scratch.lut_for(&stops, gf.color_count, paint_opacity)?;
-          let map = match gf.kind {
-            GradientKind::Linear => linear_map(start_p, end_p, inv),
-            GradientKind::Radial => radial_map(start_p, end_p, inv, gf.highlight_len.eval(self.frame), gf.highlight_angle.eval(self.frame)),
-          };
+          let grad_idx = self.eval_pending_gradient(&m, gf.kind, &gf.start, &gf.end, &gf.stops, gf.color_count, &gf.highlight_len, &gf.highlight_angle, paint_opacity)?;
           pending.push(PendingJob {
-            paint: PendingPaint::Gradient { rule: gf.rule, lut, lut_id, map },
+            paint: PendingPaint::Gradient { rule: gf.rule, grad_idx },
             start: scope_start,
-            // rlottie: a paint covers only geometry that
-            // precedes it in the walk (verified: a fill/stroke
-            // listed before a path or nested group does NOT
-            // paint that later geometry).
             end: arena.len(),
           });
         }
         Shape::Stroke(st) => {
+          if arena.len() == scope_start {
+            continue;
+          }
           let stroke_opacity = (st.opacity.eval(self.frame) / 100.0).clamp(0.0, 1.0);
           let paint_opacity = opacity * stroke_opacity;
           let color = self.color_override.unwrap_or_else(|| st.color.eval(self.frame));
@@ -514,68 +1066,29 @@ impl ShapeWalker<'_> {
           if hw <= 0.0 || !hw.is_finite() {
             continue;
           }
-          let (pattern, dash_offset) = self.dash_pattern(&st.dashes, scale);
+          let (dash_idx, dash_offset) = if st.dashes.len() <= 1 {
+            (NO_SIDE_IDX, 0.0)
+          } else {
+            self.push_dash_pattern(&st.dashes, scale)
+          };
           pending.push(PendingJob {
             paint: PendingPaint::Stroke {
-              color: Some(color),
-              lut: None,
+              color,
+              grad_idx: NO_SIDE_IDX,
               opacity: paint_opacity,
               hw,
               cap: st.cap,
               join: st.join,
               miter_limit: st.miter_limit,
-              pattern,
+              dash_idx,
               dash_offset,
             },
             start: scope_start,
-            // rlottie: a paint covers only geometry that
-            // precedes it in the walk (verified: a fill/stroke
-            // listed before a path or nested group does NOT
-            // paint that later geometry).
             end: arena.len(),
           });
         }
         Shape::GradientStroke(gs) => {
-          let stroke_opacity = (gs.opacity.eval(self.frame) / 100.0).clamp(0.0, 1.0);
-          let paint_opacity = opacity * stroke_opacity;
-          if opacity_byte(paint_opacity) == 0 {
-            continue;
-          }
-          let width = gs.width.eval(self.frame);
-          let scale = stroke_scale(&m);
-          let hw = 0.5 * width * scale;
-          if hw <= 0.0 || !hw.is_finite() {
-            continue;
-          }
-          let start_p = gs.start.eval(self.frame);
-          let end_p = gs.end.eval(self.frame);
-          let inv = m.tangent_at(start_p).inverse();
-          let stops = gs.stops.eval(self.frame);
-          let (lut, lut_id) = self.scratch.lut_for(&stops, gs.color_count, paint_opacity)?;
-          let map = match gs.kind {
-            GradientKind::Linear => linear_map(start_p, end_p, inv),
-            GradientKind::Radial => radial_map(start_p, end_p, inv, gs.highlight_len.eval(self.frame), gs.highlight_angle.eval(self.frame)),
-          };
-          let (pattern, dash_offset) = self.dash_pattern(&gs.dashes, scale);
-          pending.push(PendingJob {
-            paint: PendingPaint::Stroke {
-              color: None,
-              lut: Some((lut, lut_id, map)),
-              opacity: opacity * stroke_opacity,
-              hw,
-              cap: gs.cap,
-              join: gs.join,
-              miter_limit: gs.miter_limit,
-              pattern,
-              dash_offset,
-            },
-            start: scope_start,
-            // rlottie: a paint covers only geometry that
-            // precedes it in the walk (verified: a fill/stroke
-            // listed before a path or nested group does NOT
-            // paint that later geometry).
-            end: arena.len(),
-          });
+          self.walk_gradient_stroke(gs, &m, opacity, scope_start, arena.len(), pending)?;
         }
       }
     }
@@ -593,10 +1106,10 @@ impl ShapeWalker<'_> {
   /// second-to-last is duplicated into its place as a synthesized gap
   /// ([d,g] → dash=d, gap=d, offset=g — NOT period d+g).
   fn dash_pattern(&self, dashes: &[DashElement], scale: f32) -> (Vec<f32>, f32) {
-    let mut raw: Vec<f32> = dashes.iter().map(|d| d.value.eval(self.frame) * scale).collect();
-    if raw.len() <= 1 {
+    if dashes.len() <= 1 {
       return (Vec::new(), 0.0);
     }
+    let mut raw: Vec<f32> = dashes.iter().map(|d| d.value.eval(self.frame) * scale).collect();
     if raw.len() % 2 == 0 {
       let last = raw.last().copied().unwrap_or(0.0);
       let prev = raw.get(raw.len() - 2).copied().unwrap_or(0.0);
@@ -647,11 +1160,11 @@ impl ShapeWalker<'_> {
     scope_jobs.iter().all(|pj| match &pj.paint {
       PendingPaint::Solid { color, opacity, .. } => opacity_byte(color.a * *opacity) == 255,
       PendingPaint::Stroke {
-        color: Some(color),
-        lut: None,
+        color,
+        grad_idx,
         opacity,
         ..
-      } => opacity_byte(color.a * *opacity) == 255,
+      } if *grad_idx == NO_SIDE_IDX => opacity_byte(color.a * *opacity) == 255,
       PendingPaint::Gradient { .. } | PendingPaint::Stroke { .. } => false,
     })
   }
@@ -695,9 +1208,26 @@ impl ShapeWalker<'_> {
       let alpha = if copies > 1 { so + (eo - so) * (i as f32 / (copies - 1) as f32) } else { so };
       let block_start = arena.len();
       let shift = block_start - scope_start;
+      let is_affine = t_dev.is_affine();
       for (c, cl) in &base_arena {
+        let points = if is_affine {
+          #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+          {
+            crate::geometry::transform_points_affine_wasm(&c.points, &t_dev)
+          }
+          #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+          {
+            let mut pts = Vec::with_capacity(c.points.len());
+            for p in &c.points {
+              pts.push(Vec2::new(t_dev.a * p.x + t_dev.c * p.y + t_dev.tx, t_dev.b * p.x + t_dev.d * p.y + t_dev.ty));
+            }
+            pts
+          }
+        } else {
+          transform_points_projective(&c.points, &t_dev)
+        };
         let contour = Contour {
-          points: c.points.iter().map(|p| t_dev.apply(*p)).collect(),
+          points,
           anchors: c.anchors.clone(),
           // Repeater copies carry an extra device-space
           // conjugated transform; the flatten matrix no
@@ -717,6 +1247,7 @@ impl ShapeWalker<'_> {
     }
   }
 
+  #[inline(never)]
   fn apply_trim(&self, tr: &crate::model::Trim, arena: &mut Vec<(Contour, bool)>, pending: &mut Vec<PendingJob>, scope_start: usize) -> Result<()> {
     let start_pct = tr.start.eval(self.frame) / 100.0;
     let end_pct = tr.end.eval(self.frame) / 100.0;
@@ -729,9 +1260,6 @@ impl ShapeWalker<'_> {
       if let Some(geoms) = arena.get_mut(scope_start..) {
         for (c, _) in geoms {
           c.points.clear();
-          // Anchors are one flag per point; keeping them on an emptied
-          // contour leaves bytes that later clones (repeaters) would copy
-          // without any point count to charge them against.
           c.anchors.clear();
         }
       }
@@ -765,7 +1293,6 @@ impl ShapeWalker<'_> {
     } else {
       loopf(s, 1.0 + e)
     };
-    // Fractional ranges along the path; two when the window wraps.
     let ranges: [(f32, f32); 2] = if ss <= ee { [(ss, ee), (0.0, 0.0)] } else { [(0.0, ee), (ss, 1.0)] };
     let range_count = if ss <= ee { 1 } else { 2 };
 
@@ -783,58 +1310,26 @@ impl ShapeWalker<'_> {
             return Err(crate::Error::LimitExceeded(crate::Limit::PathCoordinate));
           }
           if closed && range_count == 2 {
-            // Closed path: the wrapped window is one continuous
-            // piece across the seam; extract_by_length wraps.
             let (pts, anc) = extract_by_length(&contour.points, &contour.anchors, true, ss * total, (1.0 + ee) * total, contour.inv_lin);
             contour.points = pts;
             contour.anchors = anc;
             arena.push((contour, false));
             continue;
           }
-          let mut pushed = 0usize;
+          let mut segs = [(0.0f32, 0.0f32); 2];
+          let mut n_segs = 0usize;
           for &(lo, hi) in ranges.iter().take(range_count) {
             if hi > lo + 1e-6 {
-              let (pts, anc) = extract_by_length(&contour.points, &contour.anchors, closed, lo * total, hi * total, contour.inv_lin);
-              if pts.len() >= 2 {
-                if pushed == 0 {
-                  arena.push((
-                    Contour {
-                      points: pts,
-                      anchors: anc,
-                      inv_lin: contour.inv_lin,
-                    },
-                    false,
-                  ));
-                } else {
-                  split_occurred = true;
-                  arena.push((
-                    Contour {
-                      points: pts,
-                      anchors: anc,
-                      inv_lin: None,
-                    },
-                    false,
-                  ));
-                }
-                pushed += 1;
-              }
+              segs[n_segs] = (lo * total, hi * total);
+              n_segs += 1;
             }
           }
-          if pushed == 0 {
-            contour.points.clear();
-            contour.anchors.clear();
-            arena.push((contour, false));
-          }
-          if arena.len() > max_shapes {
-            return Err(crate::Error::LimitExceeded(crate::Limit::RenderGeometry));
-          }
+          push_trimmed_contour(contour, closed, &segs[..n_segs], max_shapes, arena, &mut split_occurred)?;
         }
       }
       TrimMode::Individual => {
         let totals: Vec<f32> = base.iter().map(|(c, cl)| polyline_length(&c.points, *cl, c.inv_lin)).collect();
         let grand: f32 = totals.iter().sum();
-        // Lengths are non-negative: a finite sum also guarantees every
-        // contour length is finite before it becomes a clamp bound.
         if !grand.is_finite() {
           return Err(crate::Error::LimitExceeded(crate::Limit::PathCoordinate));
         }
@@ -843,49 +1338,21 @@ impl ShapeWalker<'_> {
           return Ok(());
         }
         let mut acc = 0.0f32;
-        for (ti, (mut contour, closed)) in base.into_iter().enumerate() {
+        for (ti, (contour, closed)) in base.into_iter().enumerate() {
           index_map.push(arena.len());
           let total = totals.get(ti).copied().unwrap_or(0.0);
-          let mut pushed = 0usize;
+          let mut segs = [(0.0f32, 0.0f32); 2];
+          let mut n_segs = 0usize;
           for &(lo, hi) in ranges.iter().take(range_count) {
             let c0 = (lo * grand - acc).clamp(0.0, total);
             let c1 = (hi * grand - acc).clamp(0.0, total);
             if c1 > c0 + 1e-6 {
-              let (pts, anc) = extract_by_length(&contour.points, &contour.anchors, closed, c0, c1, contour.inv_lin);
-              if pts.len() >= 2 {
-                if pushed == 0 {
-                  arena.push((
-                    Contour {
-                      points: pts,
-                      anchors: anc,
-                      inv_lin: contour.inv_lin,
-                    },
-                    false,
-                  ));
-                } else {
-                  split_occurred = true;
-                  arena.push((
-                    Contour {
-                      points: pts,
-                      anchors: anc,
-                      inv_lin: None,
-                    },
-                    false,
-                  ));
-                }
-                pushed += 1;
-              }
+              segs[n_segs] = (c0, c1);
+              n_segs += 1;
             }
           }
-          if pushed == 0 {
-            contour.points.clear();
-            contour.anchors.clear();
-            arena.push((contour, false));
-          }
+          push_trimmed_contour(contour, closed, &segs[..n_segs], max_shapes, arena, &mut split_occurred)?;
           acc += total;
-          if arena.len() > max_shapes {
-            return Err(crate::Error::LimitExceeded(crate::Limit::RenderGeometry));
-          }
         }
       }
     }
@@ -910,25 +1377,20 @@ impl ShapeWalker<'_> {
   /// passes would return the polygon unchanged). Measured: on precomp-
   /// heavy files 100% of clip calls were fully inside — this one bbox
   /// pass replaces `1 + |clip|` full S-H passes and their allocations.
+  #[cfg(test)]
   fn clip_is_noop(&self, c: &Contour) -> bool {
     if self.unbounded {
       return true;
     }
-    let wf = self.width as f32;
-    let hf = self.height as f32;
-    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for p in &c.points {
-      // NaN/inf must take the slow path: min/max ignore NaN, but the
-      // clippers' `>= 0.0` comparisons treat NaN as OUTSIDE and cut.
-      if !(p.x.is_finite() && p.y.is_finite()) {
-        return false;
+    match contour_bbox_finite(&c.points) {
+      BboxResult::Empty => true,
+      BboxResult::NonFinite => false,
+      BboxResult::Bounds(x0, y0, x1, y1) => {
+        let wf = self.width as f32;
+        let hf = self.height as f32;
+        x0 >= 0.0 && y0 >= 0.0 && x1 <= wf && y1 <= hf && self.clip.iter().all(|q| quad_contains_box(q, x0, y0, x1, y1))
       }
-      x0 = x0.min(p.x);
-      y0 = y0.min(p.y);
-      x1 = x1.max(p.x);
-      y1 = y1.max(p.y);
     }
-    c.points.is_empty() || (x0 >= 0.0 && y0 >= 0.0 && x1 <= wf && y1 <= hf && self.clip.iter().all(|q| quad_contains_box(q, x0, y0, x1, y1)))
   }
 
   /// Hash of everything besides the paint's own geometry that determines
@@ -950,79 +1412,170 @@ impl ShapeWalker<'_> {
   /// Source-level coverage key for a fill: exact bits of the UNclipped
   /// arena geometry + rule + clip signature. Coverage is a deterministic
   /// function of these, so a hit can skip snapshot+clip+raster wholesale.
+  #[cfg(test)]
   pub(super) fn fill_key(&self, slice: &[(Contour, bool)], rule: FillRule) -> u128 {
-    let mut h = self.clip_sig();
+    let h = self.clip_sig();
+    self.fill_key_with_sig((h.h1, h.h2), slice, rule)
+  }
+
+  fn fill_key_with_sig(&self, clip_sig: (u64, u64), slice: &[(Contour, bool)], rule: FillRule) -> u128 {
+    let mut h = Hasher128 { h1: clip_sig.0, h2: clip_sig.1 };
     h.mix(1); // paint kind tag: fill
     h.mix(match rule {
       FillRule::NonZero => 1,
       FillRule::EvenOdd => 2,
     });
     for (c, _) in slice {
-      for p in &c.points {
-        h.mix(p.x.to_bits());
-        h.mix(p.y.to_bits());
-      }
+      hash_points_only(&mut h, &c.points);
       h.mix(c.points.len() as u32);
     }
     h.finish()
   }
 
+  /// Single-pass fused `fill_key` + SIMD `clip_is_noop` for a 1-contour fill.
+  fn fill_key_single_and_clip_noop(&self, clip_sig: (u64, u64), c: &Contour, rule: FillRule) -> (u128, bool, BboxResult) {
+    let mut h = Hasher128 { h1: clip_sig.0, h2: clip_sig.1 };
+    h.mix(1); // paint kind tag: fill
+    h.mix(match rule {
+      FillRule::NonZero => 1,
+      FillRule::EvenOdd => 2,
+    });
+    if self.unbounded {
+      hash_points_only(&mut h, &c.points);
+      h.mix(c.points.len() as u32);
+      return (h.finish(), true, BboxResult::Empty);
+    }
+    let bbox = hash_points_and_bbox(&mut h, &c.points);
+    h.mix(c.points.len() as u32);
+    let clip_noop = match bbox {
+      BboxResult::Empty => true,
+      BboxResult::NonFinite => false,
+      BboxResult::Bounds(x0, y0, x1, y1) => {
+        let wf = self.width as f32;
+        let hf = self.height as f32;
+        x0 >= 0.0 && y0 >= 0.0 && x1 <= wf && y1 <= hf && self.clip.iter().all(|q| quad_contains_box(q, x0, y0, x1, y1))
+      }
+    };
+    (h.finish(), clip_noop, bbox)
+  }
+
   /// Source-plane key: coverage key + LUT id + gradient map bits.
+  #[inline]
   fn src_key_of(key: u128, lut_id: u64, map: &GradientMap) -> u128 {
     let mut h = Hasher128::new();
     h.mix(3); // plane kind tag: gradient source
-    h.mix(key as u32);
-    h.mix((key >> 32) as u32);
-    h.mix((key >> 64) as u32);
-    h.mix((key >> 96) as u32);
-    h.mix(lut_id as u32);
-    h.mix((lut_id >> 32) as u32);
-    let mh = map.content_hash();
-    h.mix(mh as u32);
-    h.mix((mh >> 32) as u32);
+    h.mix_u64(key as u64);
+    h.mix_u64((key >> 64) as u64);
+    h.mix_u64(lut_id);
+    h.mix_u64(map.content_hash());
     h.finish()
   }
 
   /// Source-level coverage key for a stroke: geometry (points + anchor
   /// flags + closed — all three feed the stroker) + every stroke
   /// parameter + clip signature.
+  #[cfg(test)]
   #[allow(clippy::too_many_arguments)]
   fn stroke_key(&self, slice: &[(Contour, bool)], hw: f32, cap: crate::stroke::Cap, join: crate::stroke::Join, miter_limit: f32, pattern: &[f32], dash_offset: f32) -> u128 {
-    let mut h = self.clip_sig();
+    let h = self.clip_sig();
+    self.stroke_key_with_sig((h.h1, h.h2), slice, hw, cap, join, miter_limit, pattern, dash_offset)
+  }
+
+  /// Single-pass fused `stroke_key` + SIMD inflated bbox check for a 1-contour stroke.
+  #[allow(clippy::too_many_arguments)]
+  fn stroke_key_single_and_clip_noop(
+    &self,
+    clip_sig: (u64, u64),
+    c: &Contour,
+    closed: bool,
+    hw: f32,
+    cap: crate::stroke::Cap,
+    join: crate::stroke::Join,
+    miter_limit: f32,
+    pattern: &[f32],
+    dash_offset: f32,
+    margin: f32,
+  ) -> (u128, bool) {
+    let mut h = Hasher128 { h1: clip_sig.0, h2: clip_sig.1 };
     h.mix(2); // paint kind tag: stroke
-    h.mix(hw.to_bits());
-    h.mix(miter_limit.to_bits());
-    h.mix(match cap {
-      crate::stroke::Cap::Butt => 1,
-      crate::stroke::Cap::Round => 2,
-      crate::stroke::Cap::Square => 3,
-    });
-    h.mix(match join {
-      crate::stroke::Join::Miter => 1,
-      crate::stroke::Join::Round => 2,
-      crate::stroke::Join::Bevel => 3,
-    });
+    h.mix_u64(u64::from(hw.to_bits()) | (u64::from(miter_limit.to_bits()) << 32));
+    h.mix(
+      match cap {
+        crate::stroke::Cap::Butt => 1,
+        crate::stroke::Cap::Round => 2,
+        crate::stroke::Cap::Square => 3,
+      } | (match join {
+        crate::stroke::Join::Miter => 1,
+        crate::stroke::Join::Round => 2,
+        crate::stroke::Join::Bevel => 3,
+      } << 4),
+    );
     for v in pattern {
       h.mix(v.to_bits());
     }
-    h.mix(pattern.len() as u32);
-    h.mix(dash_offset.to_bits());
-    for (c, closed) in slice {
-      for p in &c.points {
-        h.mix(p.x.to_bits());
-        h.mix(p.y.to_bits());
-      }
-      let mut bits: u32 = 0;
-      for (i, &a) in c.anchors.iter().enumerate() {
-        bits = (bits << 1) | u32::from(a);
-        if i % 32 == 31 {
-          h.mix(bits);
-          bits = 0;
+    h.mix_u64((pattern.len() as u64) | (u64::from(dash_offset.to_bits()) << 32));
+    let bbox = if self.unbounded || !margin.is_finite() {
+      hash_points_only(&mut h, &c.points);
+      BboxResult::NonFinite
+    } else {
+      hash_points_and_bbox(&mut h, &c.points)
+    };
+    hash_anchors(&mut h, &c.anchors);
+    h.mix_u64((c.anchors.len() as u64) | ((c.points.len() as u64) << 32));
+    h.mix(u32::from(closed));
+    let skip_clip = if self.unbounded {
+      true
+    } else if !margin.is_finite() {
+      false
+    } else {
+      match bbox {
+        BboxResult::Empty => true,
+        BboxResult::NonFinite => false,
+        BboxResult::Bounds(x0, y0, x1, y1) => {
+          let wf = self.width as f32;
+          let hf = self.height as f32;
+          let (x0, y0, x1, y1) = (x0 - margin, y0 - margin, x1 + margin, y1 + margin);
+          x0 >= 0.0 && y0 >= 0.0 && x1 <= wf && y1 <= hf && self.clip.iter().all(|q| quad_contains_box(q, x0, y0, x1, y1))
         }
       }
-      h.mix(bits);
-      h.mix(c.anchors.len() as u32);
-      h.mix(c.points.len() as u32);
+    };
+    (h.finish(), skip_clip)
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn stroke_key_with_sig(
+    &self,
+    clip_sig: (u64, u64),
+    slice: &[(Contour, bool)],
+    hw: f32,
+    cap: crate::stroke::Cap,
+    join: crate::stroke::Join,
+    miter_limit: f32,
+    pattern: &[f32],
+    dash_offset: f32,
+  ) -> u128 {
+    let mut h = Hasher128 { h1: clip_sig.0, h2: clip_sig.1 };
+    h.mix(2); // paint kind tag: stroke
+    h.mix_u64(u64::from(hw.to_bits()) | (u64::from(miter_limit.to_bits()) << 32));
+    h.mix(
+      match cap {
+        crate::stroke::Cap::Butt => 1,
+        crate::stroke::Cap::Round => 2,
+        crate::stroke::Cap::Square => 3,
+      } | (match join {
+        crate::stroke::Join::Miter => 1,
+        crate::stroke::Join::Round => 2,
+        crate::stroke::Join::Bevel => 3,
+      } << 4),
+    );
+    for v in pattern {
+      h.mix(v.to_bits());
+    }
+    h.mix_u64((pattern.len() as u64) | (u64::from(dash_offset.to_bits()) << 32));
+    for (c, closed) in slice {
+      hash_points_only(&mut h, &c.points);
+      hash_anchors(&mut h, &c.anchors);
+      h.mix_u64((c.anchors.len() as u64) | ((c.points.len() as u64) << 32));
       h.mix(u32::from(*closed));
     }
     h.finish()
@@ -1051,23 +1604,16 @@ impl ShapeWalker<'_> {
     if !margin.is_finite() {
       return false;
     }
-    let wf = self.width as f32;
-    let hf = self.height as f32;
-    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for p in &c.points {
-      if !(p.x.is_finite() && p.y.is_finite()) {
-        return false;
+    match contour_bbox_finite(&c.points) {
+      BboxResult::Empty => true,
+      BboxResult::NonFinite => false,
+      BboxResult::Bounds(x0, y0, x1, y1) => {
+        let wf = self.width as f32;
+        let hf = self.height as f32;
+        let (x0, y0, x1, y1) = (x0 - margin, y0 - margin, x1 + margin, y1 + margin);
+        x0 >= 0.0 && y0 >= 0.0 && x1 <= wf && y1 <= hf && self.clip.iter().all(|q| quad_contains_box(q, x0, y0, x1, y1))
       }
-      x0 = x0.min(p.x);
-      y0 = y0.min(p.y);
-      x1 = x1.max(p.x);
-      y1 = y1.max(p.y);
     }
-    if c.points.is_empty() {
-      return true;
-    }
-    let (x0, y0, x1, y1) = (x0 - margin, y0 - margin, x1 + margin, y1 + margin);
-    x0 >= 0.0 && y0 >= 0.0 && x1 <= wf && y1 <= hf && self.clip.iter().all(|q| quad_contains_box(q, x0, y0, x1, y1))
   }
 
   #[cfg(test)]
@@ -1085,19 +1631,614 @@ impl ShapeWalker<'_> {
   }
 
   /// clip_all for OWNED temporaries (stroke pieces): moves the contour
-  /// through unchanged when nothing clips — the borrowing variant clones
-  /// every piece, which the profiler showed as pure allocator churn.
+  /// through unchanged when nothing clips, skips individual precomp quads
+  /// that already enclose the bbox, and skips viewport `clip_contour` when
+  /// the contour stays strictly inside `[0..wf, 0..hf]`.
+  #[inline(never)]
   fn clip_all_owned(&self, c: Contour) -> Result<Contour> {
-    if self.unbounded || self.clip_is_noop(&c) {
+    if self.unbounded {
+      return Ok(c);
+    }
+    let bbox = contour_bbox_finite(&c.points);
+    self.clip_all_owned_with_bbox(c, bbox)
+  }
+
+  fn clip_all_owned_with_bbox(&self, mut c: Contour, bbox: BboxResult) -> Result<Contour> {
+    if self.unbounded {
       return Ok(c);
     }
     let wf = self.width as f32;
     let hf = self.height as f32;
-    let mut c = c;
-    for quad in self.clip.iter() {
-      c = clip_to_quad(&c, quad, &self.scratch.budget)?;
+    match bbox {
+      BboxResult::Empty => Ok(c),
+      BboxResult::Bounds(x0, y0, x1, y1) => {
+        let in_viewport = x0 >= 0.0 && y0 >= 0.0 && x1 <= wf && y1 <= hf;
+        if self.clip.is_empty() {
+          return if in_viewport { Ok(c) } else { clip_contour(&c, wf, hf, &self.scratch.budget) };
+        }
+        let mut clipped_by_quad = false;
+        for quad in self.clip.iter() {
+          if !quad_contains_box(quad, x0, y0, x1, y1) {
+            c = clip_to_quad(&c, quad, &self.scratch.budget)?;
+            clipped_by_quad = true;
+            if c.points.is_empty() {
+              return Ok(c);
+            }
+          }
+        }
+        if !clipped_by_quad {
+          return if in_viewport { Ok(c) } else { clip_contour(&c, wf, hf, &self.scratch.budget) };
+        }
+        // After quad clipping, every output vertex lies in the convex hull of
+        // the input contour; if strictly inside the viewport (with FP margin),
+        // viewport clipping is guaranteed a no-op.
+        let eps = 1e-2f32;
+        if x0 >= eps && y0 >= eps && x1 <= wf - eps && y1 <= hf - eps {
+          return Ok(c);
+        }
+        clip_contour(&c, wf, hf, &self.scratch.budget)
+      }
+      BboxResult::NonFinite => {
+        for quad in self.clip.iter() {
+          c = clip_to_quad(&c, quad, &self.scratch.budget)?;
+        }
+        clip_contour(&c, wf, hf, &self.scratch.budget)
+      }
     }
-    clip_contour(&c, wf, hf, &self.scratch.budget)
+  }
+}
+
+#[derive(Clone, Copy)]
+enum BboxResult {
+  Empty,
+  NonFinite,
+  Bounds(f32, f32, f32, f32),
+}
+
+#[inline(always)]
+fn hash_points_only(h: &mut Hasher128, points: &[Vec2]) {
+  for p in points {
+    let bits = u64::from(p.x.to_bits()) | (u64::from(p.y.to_bits()) << 32);
+    h.mix_u64(bits);
+  }
+}
+
+#[inline]
+fn hash_anchors(h: &mut Hasher128, anchors: &[bool]) {
+  if anchors.is_empty() {
+    return;
+  }
+  let mut chunks = anchors.chunks_exact(8);
+  for chunk in &mut chunks {
+    if let &[a0, a1, a2, a3, a4, a5, a6, a7] = chunk {
+      h.mix_u64(u64::from_le_bytes([
+        u8::from(a0),
+        u8::from(a1),
+        u8::from(a2),
+        u8::from(a3),
+        u8::from(a4),
+        u8::from(a5),
+        u8::from(a6),
+        u8::from(a7),
+      ]));
+    }
+  }
+  let mut rem_bits: u64 = 0;
+  for (i, &a) in chunks.remainder().iter().enumerate() {
+    rem_bits |= u64::from(a) << (i * 8);
+  }
+  h.mix_u64(rem_bits);
+}
+
+/// Computes the exact finite bounding box of `points` using SIMD (SSE2 on
+/// x86_64, NEON on aarch64) with zero inner-loop branches.
+#[inline]
+fn contour_bbox_finite(points: &[Vec2]) -> BboxResult {
+  let Some(first) = points.first() else {
+    return BboxResult::Empty;
+  };
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  {
+    use core::arch::x86_64::{_mm_and_si128, _mm_castps_si128, _mm_cmpeq_epi32, _mm_loadu_ps, _mm_max_ps, _mm_min_ps, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi32, _mm_storeu_ps};
+    let init = [first.x, first.y, first.x, first.y];
+    // SAFETY: SSE2 is guaranteed by `target_feature = "sse2"`; stack arrays are 4 `f32`s in bounds.
+    #[allow(unsafe_code)]
+    unsafe {
+      let mut vmin = _mm_loadu_ps(init.as_ptr());
+      let mut vmax = vmin;
+      let exp_mask = _mm_set1_epi32(0x7f80_0000u32 as i32);
+      let mut non_finite = _mm_set1_epi32(0);
+      let mut chunks = points.chunks_exact(2);
+      for chunk in &mut chunks {
+        if let &[p0, p1] = chunk {
+          let lane = [p0.x, p0.y, p1.x, p1.y];
+          let v = _mm_loadu_ps(lane.as_ptr());
+          vmin = _mm_min_ps(vmin, v);
+          vmax = _mm_max_ps(vmax, v);
+          let nf = _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v), exp_mask), exp_mask);
+          non_finite = _mm_or_si128(non_finite, nf);
+        }
+      }
+      if let Some(&r) = chunks.remainder().first() {
+        let lane = [r.x, r.y, r.x, r.y];
+        let v = _mm_loadu_ps(lane.as_ptr());
+        vmin = _mm_min_ps(vmin, v);
+        vmax = _mm_max_ps(vmax, v);
+        let nf = _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v), exp_mask), exp_mask);
+        non_finite = _mm_or_si128(non_finite, nf);
+      }
+      if _mm_movemask_epi8(non_finite) != 0 {
+        return BboxResult::NonFinite;
+      }
+      let mut mn = [0.0f32; 4];
+      let mut mx = [0.0f32; 4];
+      _mm_storeu_ps(mn.as_mut_ptr(), vmin);
+      _mm_storeu_ps(mx.as_mut_ptr(), vmax);
+      BboxResult::Bounds(mn[0].min(mn[2]), mn[1].min(mn[3]), mx[0].max(mx[2]), mx[1].max(mx[3]))
+    }
+  }
+  #[cfg(target_arch = "aarch64")]
+  {
+    use core::arch::aarch64::{vandq_u32, vceqq_u32, vdupq_n_u32, vld1q_f32, vmaxq_f32, vmaxvq_u32, vminq_f32, vorrq_u32, vreinterpretq_u32_f32, vst1q_f32};
+    let init = [first.x, first.y, first.x, first.y];
+    // SAFETY: NEON is mandatory on aarch64; stack arrays are 4 `f32`s in bounds.
+    #[allow(unsafe_code)]
+    unsafe {
+      let mut vmin = vld1q_f32(init.as_ptr());
+      let mut vmax = vmin;
+      let exp_mask = vdupq_n_u32(0x7f80_0000);
+      let mut non_finite = vdupq_n_u32(0);
+      let mut chunks = points.chunks_exact(2);
+      for chunk in &mut chunks {
+        if let &[p0, p1] = chunk {
+          let lane = [p0.x, p0.y, p1.x, p1.y];
+          let v = vld1q_f32(lane.as_ptr());
+          vmin = vminq_f32(vmin, v);
+          vmax = vmaxq_f32(vmax, v);
+          let nf = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v), exp_mask), exp_mask);
+          non_finite = vorrq_u32(non_finite, nf);
+        }
+      }
+      if let Some(&r) = chunks.remainder().first() {
+        let lane = [r.x, r.y, r.x, r.y];
+        let v = vld1q_f32(lane.as_ptr());
+        vmin = vminq_f32(vmin, v);
+        vmax = vmaxq_f32(vmax, v);
+        let nf = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v), exp_mask), exp_mask);
+        non_finite = vorrq_u32(non_finite, nf);
+      }
+      if vmaxvq_u32(non_finite) != 0 {
+        return BboxResult::NonFinite;
+      }
+      let mut mn = [0.0f32; 4];
+      let mut mx = [0.0f32; 4];
+      vst1q_f32(mn.as_mut_ptr(), vmin);
+      vst1q_f32(mx.as_mut_ptr(), vmax);
+      BboxResult::Bounds(mn[0].min(mn[2]), mn[1].min(mn[3]), mx[0].max(mx[2]), mx[1].max(mx[3]))
+    }
+  }
+  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+  {
+    use core::arch::wasm32::{f32x4, f32x4_extract_lane, f32x4_pmax, f32x4_pmin, u32x4_eq, u32x4_splat, v128, v128_and, v128_any_true, v128_load, v128_or};
+    let mut vmin = f32x4(first.x, first.y, first.x, first.y);
+    let mut vmax = vmin;
+    let exp_mask = u32x4_splat(0x7f80_0000);
+    let mut non_finite = u32x4_splat(0);
+    let mut chunks = points.chunks_exact(2);
+    // SAFETY: `simd128` is statically enabled; `Vec2` is `#[repr(C)] { x: f32, y: f32 }`
+    // (8 bytes), so each `chunks_exact(2)` slice has 16 readable bytes in bounds.
+    #[allow(unsafe_code)]
+    unsafe {
+      for chunk in &mut chunks {
+        let v = v128_load(chunk.as_ptr().cast::<v128>());
+        vmin = f32x4_pmin(vmin, v);
+        vmax = f32x4_pmax(vmax, v);
+        let nf = u32x4_eq(v128_and(v, exp_mask), exp_mask);
+        non_finite = v128_or(non_finite, nf);
+      }
+    }
+    if let Some(&r) = chunks.remainder().first() {
+      let v = f32x4(r.x, r.y, r.x, r.y);
+      vmin = f32x4_pmin(vmin, v);
+      vmax = f32x4_pmax(vmax, v);
+      let nf = u32x4_eq(v128_and(v, exp_mask), exp_mask);
+      non_finite = v128_or(non_finite, nf);
+    }
+    if v128_any_true(non_finite) {
+      return BboxResult::NonFinite;
+    }
+    BboxResult::Bounds(
+      f32x4_extract_lane::<0>(vmin).min(f32x4_extract_lane::<2>(vmin)),
+      f32x4_extract_lane::<1>(vmin).min(f32x4_extract_lane::<3>(vmin)),
+      f32x4_extract_lane::<0>(vmax).max(f32x4_extract_lane::<2>(vmax)),
+      f32x4_extract_lane::<1>(vmax).max(f32x4_extract_lane::<3>(vmax)),
+    )
+  }
+  #[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+  )))]
+  {
+    let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x, first.y);
+    for p in points {
+      if !(p.x.is_finite() && p.y.is_finite()) {
+        return BboxResult::NonFinite;
+      }
+      x0 = x0.min(p.x);
+      y0 = y0.min(p.y);
+      x1 = x1.max(p.x);
+      y1 = y1.max(p.y);
+    }
+    BboxResult::Bounds(x0, y0, x1, y1)
+  }
+}
+
+/// Fused single-pass `Hasher128::mix_u64` + SIMD bbox & branchless finiteness check.
+/// Runs integer hash multiplies in parallel with SSE2/NEON vector min/max/mask.
+#[inline]
+fn hash_points_and_bbox(h: &mut Hasher128, points: &[Vec2]) -> BboxResult {
+  let Some(first) = points.first() else {
+    return BboxResult::Empty;
+  };
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  {
+    use core::arch::x86_64::{_mm_and_si128, _mm_castps_si128, _mm_cmpeq_epi32, _mm_loadu_ps, _mm_max_ps, _mm_min_ps, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi32, _mm_storeu_ps};
+    let init = [first.x, first.y, first.x, first.y];
+    // SAFETY: SSE2 is guaranteed by `target_feature = "sse2"`; stack arrays are 4 `f32`s in bounds.
+    #[allow(unsafe_code)]
+    unsafe {
+      let mut vmin = _mm_loadu_ps(init.as_ptr());
+      let mut vmax = vmin;
+      let exp_mask = _mm_set1_epi32(0x7f80_0000u32 as i32);
+      let mut non_finite = _mm_set1_epi32(0);
+      let mut chunks = points.chunks_exact(2);
+      for chunk in &mut chunks {
+        if let &[p0, p1] = chunk {
+          let b0 = u64::from(p0.x.to_bits()) | (u64::from(p0.y.to_bits()) << 32);
+          let b1 = u64::from(p1.x.to_bits()) | (u64::from(p1.y.to_bits()) << 32);
+          h.mix_u64(b0);
+          h.mix_u64(b1);
+          let lane = [p0.x, p0.y, p1.x, p1.y];
+          let v = _mm_loadu_ps(lane.as_ptr());
+          vmin = _mm_min_ps(vmin, v);
+          vmax = _mm_max_ps(vmax, v);
+          let nf = _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v), exp_mask), exp_mask);
+          non_finite = _mm_or_si128(non_finite, nf);
+        }
+      }
+      if let Some(&r) = chunks.remainder().first() {
+        let br = u64::from(r.x.to_bits()) | (u64::from(r.y.to_bits()) << 32);
+        h.mix_u64(br);
+        let lane = [r.x, r.y, r.x, r.y];
+        let v = _mm_loadu_ps(lane.as_ptr());
+        vmin = _mm_min_ps(vmin, v);
+        vmax = _mm_max_ps(vmax, v);
+        let nf = _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v), exp_mask), exp_mask);
+        non_finite = _mm_or_si128(non_finite, nf);
+      }
+      if _mm_movemask_epi8(non_finite) != 0 {
+        return BboxResult::NonFinite;
+      }
+      let mut mn = [0.0f32; 4];
+      let mut mx = [0.0f32; 4];
+      _mm_storeu_ps(mn.as_mut_ptr(), vmin);
+      _mm_storeu_ps(mx.as_mut_ptr(), vmax);
+      BboxResult::Bounds(mn[0].min(mn[2]), mn[1].min(mn[3]), mx[0].max(mx[2]), mx[1].max(mx[3]))
+    }
+  }
+  #[cfg(target_arch = "aarch64")]
+  {
+    use core::arch::aarch64::{vandq_u32, vceqq_u32, vdupq_n_u32, vld1q_f32, vmaxq_f32, vmaxvq_u32, vminq_f32, vorrq_u32, vreinterpretq_u32_f32, vst1q_f32};
+    let init = [first.x, first.y, first.x, first.y];
+    // SAFETY: NEON is mandatory on aarch64; stack arrays are 4 `f32`s in bounds.
+    #[allow(unsafe_code)]
+    unsafe {
+      let mut vmin = vld1q_f32(init.as_ptr());
+      let mut vmax = vmin;
+      let exp_mask = vdupq_n_u32(0x7f80_0000);
+      let mut non_finite = vdupq_n_u32(0);
+      let mut chunks = points.chunks_exact(2);
+      for chunk in &mut chunks {
+        if let &[p0, p1] = chunk {
+          let b0 = u64::from(p0.x.to_bits()) | (u64::from(p0.y.to_bits()) << 32);
+          let b1 = u64::from(p1.x.to_bits()) | (u64::from(p1.y.to_bits()) << 32);
+          h.mix_u64(b0);
+          h.mix_u64(b1);
+          let lane = [p0.x, p0.y, p1.x, p1.y];
+          let v = vld1q_f32(lane.as_ptr());
+          vmin = vminq_f32(vmin, v);
+          vmax = vmaxq_f32(vmax, v);
+          let nf = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v), exp_mask), exp_mask);
+          non_finite = vorrq_u32(non_finite, nf);
+        }
+      }
+      if let Some(&r) = chunks.remainder().first() {
+        let br = u64::from(r.x.to_bits()) | (u64::from(r.y.to_bits()) << 32);
+        h.mix_u64(br);
+        let lane = [r.x, r.y, r.x, r.y];
+        let v = vld1q_f32(lane.as_ptr());
+        vmin = vminq_f32(vmin, v);
+        vmax = vmaxq_f32(vmax, v);
+        let nf = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v), exp_mask), exp_mask);
+        non_finite = vorrq_u32(non_finite, nf);
+      }
+      if vmaxvq_u32(non_finite) != 0 {
+        return BboxResult::NonFinite;
+      }
+      let mut mn = [0.0f32; 4];
+      let mut mx = [0.0f32; 4];
+      vst1q_f32(mn.as_mut_ptr(), vmin);
+      vst1q_f32(mx.as_mut_ptr(), vmax);
+      BboxResult::Bounds(mn[0].min(mn[2]), mn[1].min(mn[3]), mx[0].max(mx[2]), mx[1].max(mx[3]))
+    }
+  }
+  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+  {
+    use core::arch::wasm32::{f32x4, f32x4_extract_lane, f32x4_pmax, f32x4_pmin, u32x4_eq, u32x4_splat, v128, v128_and, v128_any_true, v128_load, v128_or};
+    let mut vmin = f32x4(first.x, first.y, first.x, first.y);
+    let mut vmax = vmin;
+    let exp_mask = u32x4_splat(0x7f80_0000);
+    let mut non_finite = u32x4_splat(0);
+    let mut chunks = points.chunks_exact(2);
+    // SAFETY: `simd128` is statically enabled; `Vec2` is `#[repr(C)] { x: f32, y: f32 }`
+    // (8 bytes), so each `chunks_exact(2)` slice has 16 readable bytes in bounds.
+    #[allow(unsafe_code)]
+    unsafe {
+      for chunk in &mut chunks {
+        if let &[p0, p1] = chunk {
+          let b0 = u64::from(p0.x.to_bits()) | (u64::from(p0.y.to_bits()) << 32);
+          let b1 = u64::from(p1.x.to_bits()) | (u64::from(p1.y.to_bits()) << 32);
+          h.mix_u64(b0);
+          h.mix_u64(b1);
+          let v = v128_load(chunk.as_ptr().cast::<v128>());
+          vmin = f32x4_pmin(vmin, v);
+          vmax = f32x4_pmax(vmax, v);
+          let nf = u32x4_eq(v128_and(v, exp_mask), exp_mask);
+          non_finite = v128_or(non_finite, nf);
+        }
+      }
+    }
+    if let Some(&r) = chunks.remainder().first() {
+      let br = u64::from(r.x.to_bits()) | (u64::from(r.y.to_bits()) << 32);
+      h.mix_u64(br);
+      let v = f32x4(r.x, r.y, r.x, r.y);
+      vmin = f32x4_pmin(vmin, v);
+      vmax = f32x4_pmax(vmax, v);
+      let nf = u32x4_eq(v128_and(v, exp_mask), exp_mask);
+      non_finite = v128_or(non_finite, nf);
+    }
+    if v128_any_true(non_finite) {
+      return BboxResult::NonFinite;
+    }
+    BboxResult::Bounds(
+      f32x4_extract_lane::<0>(vmin).min(f32x4_extract_lane::<2>(vmin)),
+      f32x4_extract_lane::<1>(vmin).min(f32x4_extract_lane::<3>(vmin)),
+      f32x4_extract_lane::<0>(vmax).max(f32x4_extract_lane::<2>(vmax)),
+      f32x4_extract_lane::<1>(vmax).max(f32x4_extract_lane::<3>(vmax)),
+    )
+  }
+  #[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+  )))]
+  {
+    let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x, first.y);
+    let mut all_finite = true;
+    for p in points {
+      let bits = u64::from(p.x.to_bits()) | (u64::from(p.y.to_bits()) << 32);
+      h.mix_u64(bits);
+      if !(p.x.is_finite() && p.y.is_finite()) {
+        all_finite = false;
+      } else {
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+      }
+    }
+    if all_finite {
+      BboxResult::Bounds(x0, y0, x1, y1)
+    } else {
+      BboxResult::NonFinite
+    }
+  }
+}
+
+/// Bit-exact SIMD `Vec2` slice lerp (`a + (b - a) * t`) for animated path morphing.
+#[inline(never)]
+fn lerp_vec2_slice_into(a: &[Vec2], b: &[Vec2], t: f32, dst: &mut Vec<Vec2>) {
+  let n = a.len().min(b.len());
+  dst.resize(n, Vec2::ZERO);
+  let a = a.get(..n).unwrap_or(&[]);
+  let b = b.get(..n).unwrap_or(&[]);
+  let out = dst.as_mut_slice();
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  {
+    use core::arch::x86_64::{_mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps, _mm_sub_ps};
+    // SAFETY: SSE2 is guaranteed by `target_feature = "sse2"`; stack arrays are 4 `f32`s in bounds.
+    #[allow(unsafe_code)]
+    unsafe {
+      let vt = _mm_set1_ps(t);
+      let mut ac = a.chunks_exact(2);
+      let mut bc = b.chunks_exact(2);
+      let mut dc = out.chunks_exact_mut(2);
+      for ((a2, b2), d2) in ac.by_ref().zip(bc.by_ref()).zip(dc.by_ref()) {
+        if let (&[a0, a1], &[b0, b1], [d0, d1]) = (a2, b2, d2) {
+          let sa = [a0.x, a0.y, a1.x, a1.y];
+          let sb = [b0.x, b0.y, b1.x, b1.y];
+          let va = _mm_loadu_ps(sa.as_ptr());
+          let vb = _mm_loadu_ps(sb.as_ptr());
+          let vr = _mm_add_ps(va, _mm_mul_ps(_mm_sub_ps(vb, va), vt));
+          let mut sr = [0.0f32; 4];
+          _mm_storeu_ps(sr.as_mut_ptr(), vr);
+          *d0 = Vec2::new(sr[0], sr[1]);
+          *d1 = Vec2::new(sr[2], sr[3]);
+        }
+      }
+      if let (Some(&ar), Some(&br), Some(dr)) = (ac.remainder().first(), bc.remainder().first(), dc.into_remainder().first_mut()) {
+        *dr = Vec2::lerp(ar, br, t);
+      }
+    }
+  }
+  #[cfg(target_arch = "aarch64")]
+  {
+    use core::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32, vsubq_f32};
+    // SAFETY: NEON is mandatory on aarch64; stack arrays are 4 `f32`s in bounds.
+    #[allow(unsafe_code)]
+    unsafe {
+      let vt = vdupq_n_f32(t);
+      let mut ac = a.chunks_exact(2);
+      let mut bc = b.chunks_exact(2);
+      let mut dc = out.chunks_exact_mut(2);
+      for ((a2, b2), d2) in ac.by_ref().zip(bc.by_ref()).zip(dc.by_ref()) {
+        if let (&[a0, a1], &[b0, b1], [d0, d1]) = (a2, b2, d2) {
+          let sa = [a0.x, a0.y, a1.x, a1.y];
+          let sb = [b0.x, b0.y, b1.x, b1.y];
+          let va = vld1q_f32(sa.as_ptr());
+          let vb = vld1q_f32(sb.as_ptr());
+          // Separate sub/mul/add (not FMA) to stay bit-exact with scalar `Vec2::lerp`.
+          let vr = vaddq_f32(va, vmulq_f32(vsubq_f32(vb, va), vt));
+          let mut sr = [0.0f32; 4];
+          vst1q_f32(sr.as_mut_ptr(), vr);
+          *d0 = Vec2::new(sr[0], sr[1]);
+          *d1 = Vec2::new(sr[2], sr[3]);
+        }
+      }
+      if let (Some(&ar), Some(&br), Some(dr)) = (ac.remainder().first(), bc.remainder().first(), dc.into_remainder().first_mut()) {
+        *dr = Vec2::lerp(ar, br, t);
+      }
+    }
+  }
+  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+  {
+    use core::arch::wasm32::{f32x4_add, f32x4_mul, f32x4_splat, f32x4_sub, v128, v128_load, v128_store};
+    let vt = f32x4_splat(t);
+    let mut ac = a.chunks_exact(2);
+    let mut bc = b.chunks_exact(2);
+    let mut dc = out.chunks_exact_mut(2);
+    // SAFETY: `simd128` is statically enabled; `Vec2` is `#[repr(C)] { x: f32, y: f32 }`
+    // (8 bytes), so each `chunks_exact(2)` slice has 16 bytes in bounds.
+    #[allow(unsafe_code)]
+    unsafe {
+      for ((a2, b2), d2) in ac.by_ref().zip(bc.by_ref()).zip(dc.by_ref()) {
+        let va = v128_load(a2.as_ptr().cast::<v128>());
+        let vb = v128_load(b2.as_ptr().cast::<v128>());
+        let vr = f32x4_add(va, f32x4_mul(f32x4_sub(vb, va), vt));
+        v128_store(d2.as_mut_ptr().cast::<v128>(), vr);
+      }
+    }
+    if let (Some(&ar), Some(&br), Some(dr)) = (ac.remainder().first(), bc.remainder().first(), dc.into_remainder().first_mut()) {
+      *dr = Vec2::lerp(ar, br, t);
+    }
+  }
+  #[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+  )))]
+  {
+    for ((&p, &q), d) in a.iter().zip(b.iter()).zip(out.iter_mut()) {
+      *d = Vec2::lerp(p, q, t);
+    }
+  }
+}
+
+fn lerp_path_data_into(a: &crate::model::PathData, b: &crate::model::PathData, t: f32, out: &mut crate::model::PathData) {
+  if a.vertices.len() < 2 || a.vertices.len() != b.vertices.len() {
+    a.lerp_into(b, t, out);
+    return;
+  }
+  out.closed = a.closed;
+  lerp_vec2_slice_into(&a.vertices, &b.vertices, t, &mut out.vertices);
+  lerp_vec2_slice_into(&a.in_tangents, &b.in_tangents, t, &mut out.in_tangents);
+  lerp_vec2_slice_into(&a.out_tangents, &b.out_tangents, t, &mut out.out_tangents);
+}
+
+/// Bit-exact SIMD `FloatList` lerp (`a + (b - a) * t`) for animated gradient stops.
+fn lerp_float_list_into(a: &crate::model::FloatList, b: &crate::model::FloatList, t: f32, out: &mut crate::model::FloatList) {
+  if a.0.len() < 4 || a.0.len() != b.0.len() {
+    a.lerp_into(b, t, out);
+    return;
+  }
+  let n = a.0.len();
+  out.0.resize(n, 0.0);
+  let sa = a.0.as_slice();
+  let sb = b.0.as_slice();
+  let sd = out.0.as_mut_slice();
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  {
+    use core::arch::x86_64::{_mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps, _mm_sub_ps};
+    // SAFETY: SSE2 is guaranteed by `target_feature = "sse2"`; `chunks_exact(4)` guarantees 4 `f32`s in bounds.
+    #[allow(unsafe_code)]
+    unsafe {
+      let vt = _mm_set1_ps(t);
+      let mut ac = sa.chunks_exact(4);
+      let mut bc = sb.chunks_exact(4);
+      let mut dc = sd.chunks_exact_mut(4);
+      for ((a4, b4), d4) in ac.by_ref().zip(bc.by_ref()).zip(dc.by_ref()) {
+        let va = _mm_loadu_ps(a4.as_ptr());
+        let vb = _mm_loadu_ps(b4.as_ptr());
+        let vr = _mm_add_ps(va, _mm_mul_ps(_mm_sub_ps(vb, va), vt));
+        _mm_storeu_ps(d4.as_mut_ptr(), vr);
+      }
+      for ((&x, &y), d) in ac.remainder().iter().zip(bc.remainder().iter()).zip(dc.into_remainder().iter_mut()) {
+        *d = x + (y - x) * t;
+      }
+    }
+  }
+  #[cfg(target_arch = "aarch64")]
+  {
+    use core::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32, vsubq_f32};
+    // SAFETY: NEON is mandatory on aarch64; `chunks_exact(4)` guarantees 4 `f32`s in bounds.
+    #[allow(unsafe_code)]
+    unsafe {
+      let vt = vdupq_n_f32(t);
+      let mut ac = sa.chunks_exact(4);
+      let mut bc = sb.chunks_exact(4);
+      let mut dc = sd.chunks_exact_mut(4);
+      for ((a4, b4), d4) in ac.by_ref().zip(bc.by_ref()).zip(dc.by_ref()) {
+        let va = vld1q_f32(a4.as_ptr());
+        let vb = vld1q_f32(b4.as_ptr());
+        let vr = vaddq_f32(va, vmulq_f32(vsubq_f32(vb, va), vt));
+        vst1q_f32(d4.as_mut_ptr(), vr);
+      }
+      for ((&x, &y), d) in ac.remainder().iter().zip(bc.remainder().iter()).zip(dc.into_remainder().iter_mut()) {
+        *d = x + (y - x) * t;
+      }
+    }
+  }
+  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+  {
+    use core::arch::wasm32::{f32x4_add, f32x4_mul, f32x4_splat, f32x4_sub, v128, v128_load, v128_store};
+    let vt = f32x4_splat(t);
+    let mut ac = sa.chunks_exact(4);
+    let mut bc = sb.chunks_exact(4);
+    let mut dc = sd.chunks_exact_mut(4);
+    // SAFETY: `simd128` is statically enabled; `chunks_exact(4)` guarantees 4 `f32`s in bounds.
+    #[allow(unsafe_code)]
+    unsafe {
+      for ((a4, b4), d4) in ac.by_ref().zip(bc.by_ref()).zip(dc.by_ref()) {
+        let va = v128_load(a4.as_ptr().cast::<v128>());
+        let vb = v128_load(b4.as_ptr().cast::<v128>());
+        let vr = f32x4_add(va, f32x4_mul(f32x4_sub(vb, va), vt));
+        v128_store(d4.as_mut_ptr().cast::<v128>(), vr);
+      }
+    }
+    for ((&x, &y), d) in ac.remainder().iter().zip(bc.remainder().iter()).zip(dc.into_remainder().iter_mut()) {
+      *d = x + (y - x) * t;
+    }
+  }
+  #[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+  )))]
+  {
+    for ((&x, &y), d) in sa.iter().zip(sb.iter()).zip(sd.iter_mut()) {
+      *d = x + (y - x) * t;
+    }
   }
 }
 
@@ -1108,38 +2249,33 @@ impl ShapeWalker<'_> {
 /// Returns the index of the next original entry.
 /// Clones a pending paint with opacity scaled (repeater copies).
 fn clone_paint(p: &PendingPaint, alpha: f32) -> PendingPaint {
-  match p {
+  match *p {
     PendingPaint::Solid { rule, color, opacity } => PendingPaint::Solid {
-      rule: *rule,
-      color: *color,
+      rule,
+      color,
       opacity: opacity * alpha,
     },
-    PendingPaint::Gradient { rule, lut, lut_id, map } => PendingPaint::Gradient {
-      rule: *rule,
-      lut: lut.clone(),
-      lut_id: *lut_id,
-      map: map.clone(),
-    },
+    PendingPaint::Gradient { rule, grad_idx } => PendingPaint::Gradient { rule, grad_idx },
     PendingPaint::Stroke {
       color,
-      lut,
+      grad_idx,
       opacity,
       hw,
       cap,
       join,
       miter_limit,
-      pattern,
+      dash_idx,
       dash_offset,
     } => PendingPaint::Stroke {
-      color: *color,
-      lut: lut.clone(),
+      color,
+      grad_idx,
       opacity: opacity * alpha,
-      hw: *hw,
-      cap: *cap,
-      join: *join,
-      miter_limit: *miter_limit,
-      pattern: pattern.clone(),
-      dash_offset: *dash_offset,
+      hw,
+      cap,
+      join,
+      miter_limit,
+      dash_idx,
+      dash_offset,
     },
   }
 }
@@ -1174,8 +2310,52 @@ fn linear_map(start: Vec2, end: Vec2, inv: Mat2x3) -> GradientMap {
   }
 }
 
+#[cold]
+#[inline(never)]
+fn transform_points_projective(points: &[Vec2], t_dev: &Mat2x3) -> Vec<Vec2> {
+  let mut out = Vec::with_capacity(points.len());
+  for p in points {
+    out.push(t_dev.apply(*p));
+  }
+  out
+}
+
+fn push_trimmed_contour(mut contour: Contour, closed: bool, segs: &[(f32, f32)], max_shapes: usize, arena: &mut Vec<(Contour, bool)>, split_occurred: &mut bool) -> Result<()> {
+  let mut pushed = 0usize;
+  for &(c0, c1) in segs {
+    let (pts, anc) = extract_by_length(&contour.points, &contour.anchors, closed, c0, c1, contour.inv_lin);
+    if pts.len() >= 2 {
+      let inv_lin = if pushed == 0 {
+        contour.inv_lin
+      } else {
+        *split_occurred = true;
+        None
+      };
+      arena.push((
+        Contour {
+          points: pts,
+          anchors: anc,
+          inv_lin,
+        },
+        false,
+      ));
+      pushed += 1;
+    }
+  }
+  if pushed == 0 {
+    contour.points.clear();
+    contour.anchors.clear();
+    arena.push((contour, false));
+  }
+  if arena.len() > max_shapes {
+    return Err(crate::Error::LimitExceeded(crate::Limit::RenderGeometry));
+  }
+  Ok(())
+}
+
 /// Polyline length in rlottie's metric (see geometry::seg_len_rlottie) so
 /// trim fractions land where rlottie puts them along curves.
+#[inline(never)]
 fn polyline_length(points: &[crate::math::Vec2], closed: bool, inv: Option<[f32; 4]>) -> f32 {
   if points.len() < 2 {
     return 0.0;

@@ -16,14 +16,13 @@ required-features = ["cli"]
 [features]
 default = ["cpu", "std"]
 cpu = []
-no-std = ["dep:hashbrown", "dep:dlmalloc"]
+no-std = ["dep:dlmalloc"]
 std = []
 cli = ["cpu", "std"]
 c-api = ["cpu"]
 wasm = ["cpu"]
 
 [dependencies]
-hashbrown = { version = "0.15", default-features = false, features = ["default-hasher", "inline-more"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 dlmalloc = { version = "0.2.14", default-features = false, features = ["global"], optional = true }
@@ -47,6 +46,7 @@ opt-level = 3
 debug = false
 lto = "fat"
 codegen-units = 1
+panic = "abort"
 
 [profile.release-size]
 inherits = "release"

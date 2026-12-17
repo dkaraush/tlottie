@@ -4,8 +4,8 @@ use crate::model::FillRule;
 use crate::renderer::frame::{Composite, FrameRenderer, Geometry, GradientKind, GradientPaint, Paint, Rule};
 use alloc::vec::Vec;
 
-use super::executor::{mark_row_bounds, RowBounds};
-use super::executor::{mode_s_wins, pack_span, unpack_span, CovEntry, PlaneData, RenderScratch, SPAN_CAPTURE_MAX};
+use super::executor::{mark_row_bounds, DirtyBox, RowBounds};
+use super::executor::{mode_s_wins, mode_s_wins_solid, pack_span, unpack_span, CovEntry, PlaneData, RenderScratch, SPAN_CAPTURE_MAX};
 
 pub(super) struct Alpha8Renderer<'a> {
   pub(super) pixels: &'a mut [u8],
@@ -46,133 +46,24 @@ impl<'a> Alpha8Renderer<'a> {
   }
 
   fn draw(&mut self, geometry: Geometry<'_>, paint: Paint<'_>) {
-    let width = self.width;
-    let antialias = self.antialias;
-    let key = geometry.cache_key;
-    let translation = geometry.raw_translation();
-    let uniform_gradient_alpha = match paint {
-      Paint::Gradient(gradient) => gradient.lut.uniform_alpha(),
-      Paint::Solid(_) => None,
-    };
-
-    if let Some(entry) = self.state.cov_cache.get(key) {
-      let (gradient_row, gradient_alpha) = (&mut self.gradient_row, &mut self.gradient_alpha);
-      let mut dirty_rows = self.surface_rows.last_mut().map(Vec::as_mut_slice);
-      let target = match self.surfaces.last_mut() {
-        Some(surface) => surface.as_mut_slice(),
-        None => &mut *self.pixels,
-      };
-      match &entry.data {
-        PlaneData::Cov(data) => {
-          let mut offset = 0usize;
-          for &(y, x0, len) in &entry.rows {
-            let (y, x0, len) = (y as usize, x0 as usize, len as usize);
-            let start = y.saturating_mul(width).saturating_add(x0);
-            if let (Some(row), Some(coverage)) = (target.get_mut(start..start.saturating_add(len)), data.get(offset..offset.saturating_add(len))) {
-              mark_row_bounds(&mut dirty_rows, y, x0, x0 + len);
-              blend_paint(row, coverage, y, x0, paint, uniform_gradient_alpha, gradient_row, gradient_alpha);
-            }
-            offset = offset.saturating_add(len);
-          }
-          return;
-        }
-        PlaneData::Spans(spans) => {
-          for &span in spans {
-            let (y, x0, len, coverage) = unpack_span(span);
-            let start = y.saturating_mul(width).saturating_add(x0);
-            if let Some(row) = target.get_mut(start..start.saturating_add(len)) {
-              mark_row_bounds(&mut dirty_rows, y, x0, x0 + len);
-              blend_uniform_paint(row, coverage, y, x0, paint, uniform_gradient_alpha, gradient_row, gradient_alpha);
-            }
-          }
-          return;
-        }
-        PlaneData::Src(_) => {}
-      }
-    }
-
-    if geometry.raster_mode.unwrap_or_else(|| mode_s_wins(geometry.raw_contours(), width.saturating_mul(self.height))) {
-      let mut cells = self.state.take_cells(width, self.height);
-      cells.fill_contours_translated(geometry.raw_contours(), translation.x, translation.y);
-      let capture = self.state.cov_cache.capture_enabled();
-      let mut spans = Vec::new();
-      let mut capture_overflow = false;
-      let (gradient_row, gradient_alpha) = (&mut self.gradient_row, &mut self.gradient_alpha);
-      let mut dirty_rows = self.surface_rows.last_mut().map(Vec::as_mut_slice);
-      let target = match self.surfaces.last_mut() {
-        Some(surface) => surface.as_mut_slice(),
-        None => &mut *self.pixels,
-      };
-      cells.sweep_spans(
-        fill_rule(match paint {
-          Paint::Solid(solid) => solid.rule,
-          Paint::Gradient(gradient) => gradient.rule,
-        }),
-        antialias,
-        |y, x0, len, coverage| {
-          let start = y.saturating_mul(width).saturating_add(x0);
-          if let Some(row) = target.get_mut(start..start.saturating_add(len)) {
-            mark_row_bounds(&mut dirty_rows, y, x0, x0 + len);
-            blend_uniform_paint(row, coverage, y, x0, paint, uniform_gradient_alpha, gradient_row, gradient_alpha);
-          }
-          if capture {
-            if spans.len() < SPAN_CAPTURE_MAX {
-              spans.push(pack_span(y, x0, len, coverage));
-            } else {
-              capture_overflow = true;
-            }
-          }
-        },
-      );
-      self.state.put_cells(cells);
-      if capture && !capture_overflow {
-        self.state.cov_cache.insert(
-          key,
-          CovEntry {
-            rows: Vec::new(),
-            data: PlaneData::Spans(spans),
-          },
-        );
-      }
-      return;
-    }
-
-    let mut raster = self.state.take_raster(width, self.height);
-    raster.fill_contours_translated(geometry.raw_contours(), translation.x, translation.y);
-    let (row_cap, data_cap) = if self.state.cov_cache.capture_enabled() { raster.capture_capacities() } else { (0, 0) };
-    let capture = self.state.cov_cache.capture_enabled() && row_cap.saturating_mul(12).saturating_add(data_cap) <= super::executor::COV_ENTRY_MAX;
-    let mut entry = CovEntry::default();
-    let (gradient_row, gradient_alpha) = (&mut self.gradient_row, &mut self.gradient_alpha);
     let mut dirty_rows = self.surface_rows.last_mut().map(Vec::as_mut_slice);
     let target = match self.surfaces.last_mut() {
       Some(surface) => surface.as_mut_slice(),
       None => &mut *self.pixels,
     };
-    raster.sweep(
-      fill_rule(match paint {
-        Paint::Solid(solid) => solid.rule,
-        Paint::Gradient(gradient) => gradient.rule,
-      }),
-      antialias,
-      |y, x0, coverage| {
-        let start = y.saturating_mul(width).saturating_add(x0);
-        let Some(row) = target.get_mut(start..start.saturating_add(coverage.len())) else {
-          return;
-        };
-        mark_row_bounds(&mut dirty_rows, y, x0, x0 + coverage.len());
-        blend_paint(row, coverage, y, x0, paint, uniform_gradient_alpha, gradient_row, gradient_alpha);
-        if capture {
-          entry.rows.push((y as u32, x0 as u32, coverage.len() as u32));
-          if let PlaneData::Cov(data) = &mut entry.data {
-            data.extend_from_slice(coverage);
-          }
-        }
-      },
+    let _ = draw_into_alpha8(
+      target,
+      self.width,
+      self.height,
+      self.antialias,
+      false,
+      self.state,
+      &mut dirty_rows,
+      &mut self.gradient_row,
+      &mut self.gradient_alpha,
+      geometry,
+      paint,
     );
-    self.state.put_raster(raster);
-    if capture {
-      self.state.cov_cache.insert(key, entry);
-    }
   }
 
   fn apply_mask(&mut self, geometry: Geometry<'_>, mode: u8, inverted: bool, opacity: u8, first: bool, last: bool) {
@@ -302,6 +193,302 @@ impl FrameRenderer for Alpha8Renderer<'_> {
   fn retains_geometry(&self, cache_key: u128) -> bool {
     self.state.cov_cache.contains_coverage(cache_key)
   }
+
+  fn retention_token(&self) -> u64 {
+    self.state.cov_cache.retention_token(true)
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_into_alpha8(
+  target: &mut [u8],
+  width: usize,
+  height: usize,
+  antialias: bool,
+  dst_clear: bool,
+  state: &mut RenderScratch,
+  dirty_rows: &mut Option<&mut [RowBounds]>,
+  gradient_row: &mut Vec<u32>,
+  gradient_alpha: &mut Vec<u8>,
+  geometry: Geometry<'_>,
+  paint: Paint<'_>,
+) -> DirtyBox {
+  let uniform_alpha = match paint {
+    Paint::Solid(solid) => Some(((solid.color.a * solid.opacity).clamp(0.0, 1.0) * 255.0) as u8),
+    Paint::Gradient(gradient) => {
+      if gradient.alpha == 0 {
+        return DirtyBox::empty();
+      }
+      gradient.lut.uniform_alpha().map(|a| {
+        if gradient.alpha == 255 {
+          a
+        } else {
+          ((u32::from(a) * u32::from(gradient.alpha) + 127) / 255) as u8
+        }
+      })
+    }
+  };
+  if uniform_alpha == Some(0) {
+    return DirtyBox::empty();
+  }
+
+  let key = geometry.cache_key;
+  let translation = geometry.raw_translation();
+  let mut draw_dirty = DirtyBox::empty();
+
+  if let Some(entry) = state.cov_cache.get(key) {
+    match &entry.data {
+      PlaneData::Cov(data) => {
+        let mut offset = 0usize;
+        for &(y, x0, len) in &entry.rows {
+          let (y, x0, len) = (y as usize, x0 as usize, len as usize);
+          let start = y.saturating_mul(width).saturating_add(x0);
+          if let (Some(row), Some(coverage)) = (target.get_mut(start..start.saturating_add(len)), data.get(offset..offset.saturating_add(len))) {
+            mark_row_bounds(dirty_rows, y, x0, x0 + len);
+            draw_dirty.mark_row(y, x0, x0 + len);
+            blend_paint(row, coverage, y, x0, paint, uniform_alpha, dst_clear, gradient_row, gradient_alpha);
+          }
+          offset = offset.saturating_add(len);
+        }
+        return draw_dirty;
+      }
+      PlaneData::Spans(spans) => {
+        for &span in spans {
+          let (y, x0, len, coverage) = unpack_span(span);
+          let start = y.saturating_mul(width).saturating_add(x0);
+          if let Some(row) = target.get_mut(start..start.saturating_add(len)) {
+            if blend_uniform_paint(row, coverage, y, x0, paint, uniform_alpha, dst_clear, gradient_row, gradient_alpha) {
+              mark_row_bounds(dirty_rows, y, x0, x0 + len);
+              draw_dirty.mark_row(y, x0, x0 + len);
+            }
+          }
+        }
+        return draw_dirty;
+      }
+      PlaneData::Src(_) => {}
+    }
+  }
+
+  let contours = geometry.raw_contours();
+  if contours.is_empty() {
+    return draw_dirty;
+  }
+
+  let rule = fill_rule(match paint {
+    Paint::Solid(solid) => solid.rule,
+    Paint::Gradient(gradient) => gradient.rule,
+  });
+
+  let use_mode_s = geometry.raster_mode.unwrap_or_else(|| {
+    let area = width.saturating_mul(height);
+    if uniform_alpha.is_some() {
+      mode_s_wins_solid(contours, area)
+    } else {
+      mode_s_wins(contours, area)
+    }
+  });
+
+  if use_mode_s {
+    let mut cells = state.take_cells(width, height);
+    cells.fill_contours_translated(contours, translation.x, translation.y);
+    let capture = state.cov_cache.capture_enabled();
+    let mut spans = Vec::new();
+    let mut capture_overflow = false;
+    cells.sweep_rows(rule, antialias, |y, row_spans| {
+      if row_spans.is_empty() {
+        return;
+      }
+      let row_base = y.saturating_mul(width);
+      let Some(row_dst) = target.get_mut(row_base..row_base.saturating_add(width)) else {
+        return;
+      };
+      let mut dirty_x0 = usize::MAX;
+      let mut dirty_x1 = 0usize;
+      if let Some(alpha) = uniform_alpha {
+        if dst_clear {
+          if alpha == 255 {
+            for &sp in row_spans {
+              let x0 = sp.x0();
+              let len = sp.len();
+              let cov = sp.cov();
+              let x1 = x0 + len;
+              if x1 <= width && cov != 0 {
+                fill_u8_span(&mut row_dst[x0..x1], cov);
+                if x0 < dirty_x0 {
+                  dirty_x0 = x0;
+                }
+                if x1 > dirty_x1 {
+                  dirty_x1 = x1;
+                }
+              }
+            }
+          } else {
+            let a = u32::from(alpha);
+            for &sp in row_spans {
+              let x0 = sp.x0();
+              let len = sp.len();
+              let cov = sp.cov();
+              let x1 = x0 + len;
+              let source = ((a * u32::from(cov) + 127) / 255) as u8;
+              if x1 <= width && source != 0 {
+                fill_u8_span(&mut row_dst[x0..x1], source);
+                if x0 < dirty_x0 {
+                  dirty_x0 = x0;
+                }
+                if x1 > dirty_x1 {
+                  dirty_x1 = x1;
+                }
+              }
+            }
+          }
+        } else if alpha == 255 {
+          for &sp in row_spans {
+            let x0 = sp.x0();
+            let len = sp.len();
+            let cov = sp.cov();
+            let x1 = x0 + len;
+            if x1 <= width && cov != 0 {
+              if cov == 255 {
+                fill_u8_span(&mut row_dst[x0..x1], 255);
+              } else if len == 1 {
+                let d = &mut row_dst[x0];
+                let s = u32::from(cov);
+                *d = (s + ((u32::from(*d) * (256 - s)) >> 8)).min(255) as u8;
+              } else {
+                crate::simd::alpha_blend_uniform(&mut row_dst[x0..x1], cov, 255);
+              }
+              if x0 < dirty_x0 {
+                dirty_x0 = x0;
+              }
+              if x1 > dirty_x1 {
+                dirty_x1 = x1;
+              }
+            }
+          }
+        } else {
+          let a = u32::from(alpha);
+          for &sp in row_spans {
+            let x0 = sp.x0();
+            let len = sp.len();
+            let cov = sp.cov();
+            let x1 = x0 + len;
+            if x1 <= width {
+              let s = (a * u32::from(cov) + 127) / 255;
+              if s != 0 {
+                if len == 1 {
+                  let d = &mut row_dst[x0];
+                  *d = (s + ((u32::from(*d) * (256 - s)) >> 8)).min(255) as u8;
+                } else {
+                  crate::simd::alpha_blend_uniform(&mut row_dst[x0..x1], cov, alpha);
+                }
+                if x0 < dirty_x0 {
+                  dirty_x0 = x0;
+                }
+                if x1 > dirty_x1 {
+                  dirty_x1 = x1;
+                }
+              }
+            }
+          }
+        }
+      } else if let Paint::Gradient(gradient) = paint {
+        for &sp in row_spans {
+          let x0 = sp.x0();
+          let len = sp.len();
+          let cov = sp.cov();
+          let x1 = x0 + len;
+          if x1 <= width {
+            sample_gradient_row(gradient_row, len, y, x0, gradient);
+            extract_gradient_alpha(gradient_alpha, gradient_row, gradient.alpha);
+            blend_solid(&mut row_dst[x0..x1], gradient_alpha, cov, dst_clear);
+            if x0 < dirty_x0 {
+              dirty_x0 = x0;
+            }
+            if x1 > dirty_x1 {
+              dirty_x1 = x1;
+            }
+          }
+        }
+      }
+      if dirty_x0 < dirty_x1 {
+        mark_row_bounds(dirty_rows, y, dirty_x0, dirty_x1);
+        draw_dirty.mark_row(y, dirty_x0, dirty_x1);
+      }
+      if capture && !capture_overflow {
+        if spans.len().saturating_add(row_spans.len()) <= SPAN_CAPTURE_MAX {
+          for &sp in row_spans {
+            spans.push(pack_span(y, sp.x0(), sp.len(), sp.cov()));
+          }
+        } else {
+          capture_overflow = true;
+        }
+      }
+    });
+    state.put_cells(cells);
+    if capture && !capture_overflow {
+      state.cov_cache.insert(
+        key,
+        CovEntry {
+          rows: Vec::new(),
+          data: PlaneData::Spans(spans),
+        },
+      );
+    }
+    return draw_dirty;
+  }
+
+  let mut raster = state.take_raster(width, height);
+  raster.fill_contours_translated(contours, translation.x, translation.y);
+  let (row_len, data_len, row_cap, data_cap) = if state.cov_cache.capture_enabled() { raster.capture_sizes() } else { (0, 0, 0, 0) };
+  let grown_bytes = row_cap.saturating_mul(12).saturating_add(data_cap);
+  let capture = state.cov_cache.capture_enabled() && grown_bytes <= super::executor::COV_ENTRY_MAX;
+  let mut entry = if capture {
+    let (alloc_rows, alloc_data) = if width.saturating_mul(height) <= 160 * 160 {
+      (row_cap, data_cap)
+    } else {
+      (row_len, data_len)
+    };
+    CovEntry {
+      rows: Vec::with_capacity(alloc_rows),
+      data: PlaneData::Cov(Vec::with_capacity(alloc_data)),
+    }
+  } else {
+    CovEntry::default()
+  };
+  raster.sweep(rule, antialias, |y, x0, coverage| {
+    let start = y.saturating_mul(width).saturating_add(x0);
+    let Some(row) = target.get_mut(start..start.saturating_add(coverage.len())) else {
+      return;
+    };
+    mark_row_bounds(dirty_rows, y, x0, x0 + coverage.len());
+    draw_dirty.mark_row(y, x0, x0 + coverage.len());
+    blend_paint(row, coverage, y, x0, paint, uniform_alpha, dst_clear, gradient_row, gradient_alpha);
+    if capture {
+      entry.rows.push((y as u32, x0 as u32, coverage.len() as u32));
+      if let PlaneData::Cov(data) = &mut entry.data {
+        data.extend_from_slice(coverage);
+      }
+    }
+  });
+  state.put_raster(raster);
+  if capture {
+    state.cov_cache.insert_sized(key, entry, grown_bytes.saturating_add(64));
+  }
+  draw_dirty
+}
+
+#[inline(always)]
+fn fill_u8_span(dst: &mut [u8], val: u8) {
+  let len = dst.len();
+  if len == 1 {
+    dst[0] = val;
+  } else if len <= 16 {
+    for b in dst {
+      *b = val;
+    }
+  } else {
+    dst.fill(val);
+  }
 }
 
 fn fill_rule(rule: Rule) -> FillRule {
@@ -311,48 +498,72 @@ fn fill_rule(rule: Rule) -> FillRule {
   }
 }
 
-fn blend_solid(destination: &mut [u8], coverage: &[u8], alpha: u8) {
+fn blend_solid(destination: &mut [u8], coverage: &[u8], alpha: u8, dst_clear: bool) {
+  if dst_clear && alpha == 255 {
+    destination.copy_from_slice(coverage);
+    return;
+  }
   crate::simd::alpha_blend_solid(destination, coverage, alpha);
 }
 
-fn blend_paint(destination: &mut [u8], coverage: &[u8], y: usize, x0: usize, paint: Paint<'_>, uniform_gradient_alpha: Option<u8>, gradient_row: &mut Vec<u32>, gradient_alpha: &mut Vec<u8>) {
-  match paint {
-    Paint::Solid(solid) => {
-      let alpha = (solid.color.a * solid.opacity).clamp(0.0, 1.0);
-      blend_solid(destination, coverage, (alpha * 255.0) as u8);
-    }
-    Paint::Gradient(gradient) => match uniform_gradient_alpha {
-      Some(255) => blend_coverage(destination, coverage),
-      Some(alpha) => blend_solid(destination, coverage, alpha),
-      None => blend_gradient(destination, coverage, y, x0, gradient, gradient_row, gradient_alpha),
-    },
+#[allow(clippy::too_many_arguments)]
+fn blend_paint(
+  destination: &mut [u8],
+  coverage: &[u8],
+  y: usize,
+  x0: usize,
+  paint: Paint<'_>,
+  uniform_alpha: Option<u8>,
+  dst_clear: bool,
+  gradient_row: &mut Vec<u32>,
+  gradient_alpha: &mut Vec<u8>,
+) {
+  if let Some(alpha) = uniform_alpha {
+    blend_solid(destination, coverage, alpha, dst_clear);
+  } else if let Paint::Gradient(gradient) = paint {
+    blend_gradient(destination, coverage, y, x0, gradient, gradient_row, gradient_alpha);
   }
 }
 
-fn blend_uniform_paint(destination: &mut [u8], coverage: u8, y: usize, x0: usize, paint: Paint<'_>, uniform_gradient_alpha: Option<u8>, gradient_row: &mut Vec<u32>, gradient_alpha: &mut Vec<u8>) {
-  match paint {
-    Paint::Solid(solid) => {
-      let alpha = (solid.color.a * solid.opacity).clamp(0.0, 1.0);
-      blend_uniform(destination, coverage, (alpha * 255.0) as u8);
-    }
-    Paint::Gradient(gradient) => match uniform_gradient_alpha {
-      Some(255) => blend_uniform(destination, coverage, 255),
-      Some(alpha) => blend_uniform(destination, coverage, alpha),
-      None => {
-        sample_gradient_row(gradient_row, destination.len(), y, x0, gradient);
-        extract_gradient_alpha(gradient_alpha, gradient_row);
-        crate::simd::alpha_blend_solid(destination, gradient_alpha, coverage);
+#[allow(clippy::too_many_arguments)]
+fn blend_uniform_paint(
+  destination: &mut [u8],
+  coverage: u8,
+  y: usize,
+  x0: usize,
+  paint: Paint<'_>,
+  uniform_alpha: Option<u8>,
+  dst_clear: bool,
+  gradient_row: &mut Vec<u32>,
+  gradient_alpha: &mut Vec<u8>,
+) -> bool {
+  if let Some(alpha) = uniform_alpha {
+    if dst_clear {
+      let source = if alpha == 255 {
+        coverage
+      } else {
+        ((u32::from(alpha) * u32::from(coverage) + 127) / 255) as u8
+      };
+      if source == 0 {
+        return false;
       }
-    },
+      destination.fill(source);
+      return true;
+    }
+    blend_uniform(destination, coverage, alpha);
+    return true;
   }
+  if let Paint::Gradient(gradient) = paint {
+    sample_gradient_row(gradient_row, destination.len(), y, x0, gradient);
+    extract_gradient_alpha(gradient_alpha, gradient_row, gradient.alpha);
+    blend_solid(destination, gradient_alpha, coverage, dst_clear);
+    return true;
+  }
+  false
 }
 
 fn blend_uniform(destination: &mut [u8], coverage: u8, alpha: u8) {
   crate::simd::alpha_blend_uniform(destination, coverage, alpha);
-}
-
-fn blend_coverage(destination: &mut [u8], coverage: &[u8]) {
-  crate::simd::alpha_blend_solid(destination, coverage, 255);
 }
 
 fn composite_over(destination: &mut [u8], source: &[u8], opacity: u8) {
@@ -361,13 +572,18 @@ fn composite_over(destination: &mut [u8], source: &[u8], opacity: u8) {
 
 fn blend_gradient(destination: &mut [u8], coverage: &[u8], y: usize, x0: usize, paint: &GradientPaint, gradient_row: &mut Vec<u32>, gradient_alpha: &mut Vec<u8>) {
   sample_gradient_row(gradient_row, destination.len().min(coverage.len()), y, x0, paint);
-  extract_gradient_alpha(gradient_alpha, gradient_row);
+  extract_gradient_alpha(gradient_alpha, gradient_row, paint.alpha);
   crate::simd::alpha_blend_product(destination, coverage, gradient_alpha);
 }
 
-fn extract_gradient_alpha(out: &mut Vec<u8>, samples: &[u32]) {
+fn extract_gradient_alpha(out: &mut Vec<u8>, samples: &[u32], alpha: u8) {
   out.clear();
-  out.extend(samples.iter().map(|sample| (sample >> 24) as u8));
+  if alpha == 255 {
+    out.extend(samples.iter().map(|sample| (sample >> 24) as u8));
+  } else {
+    let a = u32::from(alpha);
+    out.extend(samples.iter().map(|sample| (((sample >> 24) * a + 127) / 255) as u8));
+  }
 }
 
 fn sample_gradient_row(out: &mut Vec<u32>, len: usize, y: usize, x0: usize, paint: &GradientPaint) {

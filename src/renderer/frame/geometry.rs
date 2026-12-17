@@ -43,6 +43,7 @@ pub(crate) const MAX_SEGS: usize = 128;
 /// Dash and trim boundaries must be placed with THIS metric or they drift
 /// visibly out of phase with rlottie along curves. Geometry itself
 /// (flattening, stroking) stays Euclidean.
+#[inline(always)]
 pub(crate) fn seg_len_rlottie(dx: f32, dy: f32) -> f32 {
   let (ax, ay) = (dx.abs(), dy.abs());
   if ax > ay {
@@ -52,36 +53,538 @@ pub(crate) fn seg_len_rlottie(dx: f32, dy: f32) -> f32 {
   }
 }
 
-pub(crate) fn cubic_segments(p0: Vec2, c1: Vec2, c2: Vec2, p1: Vec2, tolerance: f32) -> usize {
-  // Error-bounded uniform flattening: for n segments the max deviation is
-  // <= 3/4 * M / n^2 where M is the largest second-difference norm of the
-  // control polygon (measured 0.74·M/n²; the oft-quoted 3/16 bound is for
-  // one *subdivision level*, not n uniform segments). Solve for n at
-  // tolerance 0.05 px: n = sqrt((0.75/0.05)·M) = sqrt(15·M).
-  // Gentle curves get few segments, tight curves get many.
-  let d2a = ((p0.x - 2.0 * c1.x + c2.x).abs()).max((p0.y - 2.0 * c1.y + c2.y).abs());
-  let d2b = ((c1.x - 2.0 * c2.x + p1.x).abs()).max((c1.y - 2.0 * c2.y + p1.y).abs());
-  let m_norm = d2a.max(d2b);
-  let coefficient = 0.75 / tolerance.clamp(0.01, 4.0);
-  ((m_norm * coefficient).sqrt().ceil() as usize).clamp(2, MAX_SEGS)
+#[inline(always)]
+fn fmax_fast(a: f32, b: f32) -> f32 {
+  if a > b { a } else { b }
 }
 
-fn flatten_cubic(out: &mut Vec<Vec2>, anchors: &mut Vec<bool>, p0: Vec2, c1: Vec2, c2: Vec2, p1: Vec2, tolerance: f32) {
-  let n = cubic_segments(p0, c1, c2, p1, tolerance);
-  let step = 1.0 / n as f32;
-  let mut t = step;
-  for _ in 0..n.saturating_sub(1) {
-    let omt = 1.0 - t;
-    let a = omt * omt * omt;
-    let b = 3.0 * omt * omt * t;
-    let c = 3.0 * omt * t * t;
-    let d = t * t * t;
-    out.push(Vec2::new(a * p0.x + b * c1.x + c * c2.x + d * p1.x, a * p0.y + b * c1.y + c * c2.y + d * p1.y));
-    anchors.push(false);
-    t += step;
+#[inline(always)]
+fn cubic_segments_with_coeff(p0: Vec2, c1: Vec2, c2: Vec2, p1: Vec2, coefficient: f32) -> usize {
+  let d2a = fmax_fast((p0.x - 2.0 * c1.x + c2.x).abs(), (p0.y - 2.0 * c1.y + c2.y).abs());
+  let d2b = fmax_fast((c1.x - 2.0 * c2.x + p1.x).abs(), (c1.y - 2.0 * c2.y + p1.y).abs());
+  let m_norm = fmax_fast(d2a, d2b);
+  let m_scaled = m_norm * coefficient;
+  if !(m_scaled > 1.0) {
+    return 1;
   }
-  out.push(p1);
-  anchors.push(true);
+  if m_scaled <= 4.0 {
+    return 2;
+  }
+  if m_scaled <= 9.0 {
+    return 3;
+  }
+  if m_scaled <= 16.0 {
+    return 4;
+  }
+  let s = m_scaled.sqrt();
+  if s >= MAX_SEGS as f32 {
+    return MAX_SEGS;
+  }
+  let i = s as i32;
+  (i + i32::from(s > i as f32)) as usize
+}
+
+pub(crate) fn cubic_segments(p0: Vec2, c1: Vec2, c2: Vec2, p1: Vec2, tolerance: f32) -> usize {
+  // Wang's error-bounded uniform flattening: for n segments the worst-case
+  // sagitta bound is 0.75·M/n², so n = ceil(sqrt((0.75 / tol) · M)).
+  let coefficient = 0.75 / tolerance.clamp(0.01, 4.0);
+  cubic_segments_with_coeff(p0, c1, c2, p1, coefficient)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[allow(clippy::too_many_arguments, unsafe_code)]
+/// # Safety
+///
+/// SSE2 must be available (statically guaranteed by the `target_feature = "sse2"` cfg gate on this item);
+/// `dst` must be valid for writes of `rem & !3` `Vec2`s.
+unsafe fn eval_cubic_sse2_loop(
+  mut dst: *mut Vec2,
+  mut rem: usize,
+  mut t: f32,
+  step: f32,
+  ax: f32,
+  bx: f32,
+  cx: f32,
+  dx: f32,
+  ay: f32,
+  by: f32,
+  cy: f32,
+  dy: f32,
+) -> (usize, f32) {
+  use core::arch::x86_64::{_mm_add_ps, _mm_mul_ps, _mm_set1_ps, _mm_setr_ps, _mm_storeu_ps, _mm_unpackhi_ps, _mm_unpacklo_ps};
+  let mut written = 0usize;
+  // SAFETY: SSE2 is statically enabled via `target_feature = "sse2"`; caller
+  // guarantees `dst` has space for at least `rem` `#[repr(C)] Vec2`s (8 f32s per 4 points).
+  unsafe {
+    let axv = _mm_set1_ps(ax);
+    let bxv = _mm_set1_ps(bx);
+    let cxv = _mm_set1_ps(cx);
+    let dxv = _mm_set1_ps(dx);
+    let ayv = _mm_set1_ps(ay);
+    let byv = _mm_set1_ps(by);
+    let cyv = _mm_set1_ps(cy);
+    let dyv = _mm_set1_ps(dy);
+    let step4 = _mm_set1_ps(step * 4.0);
+    let mut tv = _mm_setr_ps(t, t + step, t + 2.0 * step, t + 3.0 * step);
+    while rem >= 4 {
+      let x = _mm_add_ps(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(axv, tv), bxv), tv), cxv), tv), dxv);
+      let y = _mm_add_ps(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(ayv, tv), byv), tv), cyv), tv), dyv);
+      let xy01 = _mm_unpacklo_ps(x, y);
+      let xy23 = _mm_unpackhi_ps(x, y);
+      let p = dst.cast::<f32>();
+      _mm_storeu_ps(p, xy01);
+      _mm_storeu_ps(p.add(4), xy23);
+      dst = dst.add(4);
+      tv = _mm_add_ps(tv, step4);
+      t += 4.0 * step;
+      written += 4;
+      rem -= 4;
+    }
+  }
+  (written, t)
+}
+
+#[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+/// # Safety
+///
+/// The running CPU must support AVX2 (callers check `crate::simd::use_avx2()`); `dst` must be valid for
+/// writes of `rem & !7` `Vec2`s.
+unsafe fn eval_cubic_avx2_loop(
+  mut dst: *mut Vec2,
+  mut rem: usize,
+  mut t: f32,
+  step: f32,
+  ax: f32,
+  bx: f32,
+  cx: f32,
+  dx: f32,
+  ay: f32,
+  by: f32,
+  cy: f32,
+  dy: f32,
+) -> (usize, f32) {
+  use core::arch::x86_64::{_mm256_add_ps, _mm256_mul_ps, _mm256_permute2f128_ps, _mm256_set1_ps, _mm256_setr_ps, _mm256_storeu_ps, _mm256_unpackhi_ps, _mm256_unpacklo_ps};
+  let mut written = 0usize;
+  // SAFETY: Caller verified AVX2 via CPUID and guarantees `dst` has space for
+  // at least `rem` `#[repr(C)] Vec2`s (16 f32s per 8 points).
+  unsafe {
+    let axv = _mm256_set1_ps(ax);
+    let bxv = _mm256_set1_ps(bx);
+    let cxv = _mm256_set1_ps(cx);
+    let dxv = _mm256_set1_ps(dx);
+    let ayv = _mm256_set1_ps(ay);
+    let byv = _mm256_set1_ps(by);
+    let cyv = _mm256_set1_ps(cy);
+    let dyv = _mm256_set1_ps(dy);
+    let step8 = _mm256_set1_ps(step * 8.0);
+    let mut tv = _mm256_setr_ps(
+      t,
+      t + step,
+      t + 2.0 * step,
+      t + 3.0 * step,
+      t + 4.0 * step,
+      t + 5.0 * step,
+      t + 6.0 * step,
+      t + 7.0 * step,
+    );
+    while rem >= 8 {
+      let x = _mm256_add_ps(_mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(axv, tv), bxv), tv), cxv), tv), dxv);
+      let y = _mm256_add_ps(_mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(ayv, tv), byv), tv), cyv), tv), dyv);
+      let lo = _mm256_unpacklo_ps(x, y);
+      let hi = _mm256_unpackhi_ps(x, y);
+      let p0123 = _mm256_permute2f128_ps::<0x20>(lo, hi);
+      let p4567 = _mm256_permute2f128_ps::<0x31>(lo, hi);
+      let p = dst.cast::<f32>();
+      _mm256_storeu_ps(p, p0123);
+      _mm256_storeu_ps(p.add(8), p4567);
+      dst = dst.add(8);
+      tv = _mm256_add_ps(tv, step8);
+      t += 8.0 * step;
+      written += 8;
+      rem -= 8;
+    }
+  }
+  (written, t)
+}
+
+/// 4-wide NEON Horner-form FMA cubic evaluation loop (`3 fmla` per axis +
+/// direct `st2` interleave into `#[repr(C)] Vec2` output).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+#[allow(clippy::too_many_arguments, unsafe_code)]
+///
+/// # Safety
+///
+/// NEON must be available (architecturally mandatory on aarch64); `dst` must be valid for writes of `rem &
+/// !3` `Vec2`s.
+unsafe fn eval_cubic_neon_loop(mut dst: *mut Vec2, mut rem: usize, mut t: f32, step: f32, ax: f32, bx: f32, cx: f32, dx: f32, ay: f32, by: f32, cy: f32, dy: f32) -> (usize, f32) {
+  use core::arch::aarch64::{float32x4x2_t, vaddq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vst2q_f32};
+  let axv = vdupq_n_f32(ax);
+  let bxv = vdupq_n_f32(bx);
+  let cxv = vdupq_n_f32(cx);
+  let dxv = vdupq_n_f32(dx);
+  let ayv = vdupq_n_f32(ay);
+  let byv = vdupq_n_f32(by);
+  let cyv = vdupq_n_f32(cy);
+  let dyv = vdupq_n_f32(dy);
+  let step4 = vdupq_n_f32(step * 4.0);
+  let t_init = [t, t + step, t + 2.0 * step, t + 3.0 * step];
+  let mut written = 0usize;
+  // SAFETY: Caller guarantees `dst` has space for at least `rem` `#[repr(C)] Vec2`s (8 f32s per 4 points).
+  unsafe {
+    let mut tv = vld1q_f32(t_init.as_ptr());
+    while rem >= 4 {
+      let x = vfmaq_f32(dxv, tv, vfmaq_f32(cxv, tv, vfmaq_f32(bxv, tv, axv)));
+      let y = vfmaq_f32(dyv, tv, vfmaq_f32(cyv, tv, vfmaq_f32(byv, tv, ayv)));
+      vst2q_f32(dst.cast::<f32>(), float32x4x2_t(x, y));
+      dst = dst.add(4);
+      tv = vaddq_f32(tv, step4);
+      t += 4.0 * step;
+      written += 4;
+      rem -= 4;
+    }
+  }
+  (written, t)
+}
+
+/// 4-wide WASM `simd128` Horner-form cubic evaluation loop + interleave store
+/// into `#[repr(C)] Vec2` output (matches `eval_cubic_sse2_loop`).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+#[allow(clippy::too_many_arguments, unsafe_code)]
+///
+/// # Safety
+///
+/// `simd128` must be available (statically guaranteed by the `target_feature = "simd128"` cfg gate on this
+/// item); `dst` must be valid for writes of `rem & !3` `Vec2`s.
+unsafe fn eval_cubic_wasm_loop(
+  mut dst: *mut Vec2,
+  mut rem: usize,
+  mut t: f32,
+  step: f32,
+  ax: f32,
+  bx: f32,
+  cx: f32,
+  dx: f32,
+  ay: f32,
+  by: f32,
+  cy: f32,
+  dy: f32,
+) -> (usize, f32) {
+  use core::arch::wasm32::{f32x4, f32x4_add, f32x4_mul, f32x4_splat, i32x4_shuffle, v128, v128_store};
+  let axv = f32x4_splat(ax);
+  let bxv = f32x4_splat(bx);
+  let cxv = f32x4_splat(cx);
+  let dxv = f32x4_splat(dx);
+  let ayv = f32x4_splat(ay);
+  let byv = f32x4_splat(by);
+  let cyv = f32x4_splat(cy);
+  let dyv = f32x4_splat(dy);
+  let mut written = 0usize;
+  // SAFETY: `simd128` is statically enabled via `target_feature = "simd128"`; caller
+  // guarantees `dst` has space for at least `rem` `#[repr(C)] Vec2`s (8 f32s per 4 points).
+  unsafe {
+    while rem >= 4 {
+      // Advance `t` with identical scalar `t += step` rounding so every lane matches
+      // the scalar Horner loop bit-for-bit.
+      let t0 = t;
+      let t1 = t0 + step;
+      let t2 = t1 + step;
+      let t3 = t2 + step;
+      t = t3 + step;
+      let tv = f32x4(t0, t1, t2, t3);
+      let x = f32x4_add(f32x4_mul(f32x4_add(f32x4_mul(f32x4_add(f32x4_mul(axv, tv), bxv), tv), cxv), tv), dxv);
+      let y = f32x4_add(f32x4_mul(f32x4_add(f32x4_mul(f32x4_add(f32x4_mul(ayv, tv), byv), tv), cyv), tv), dyv);
+      let xy01 = i32x4_shuffle::<0, 4, 1, 5>(x, y);
+      let xy23 = i32x4_shuffle::<2, 6, 3, 7>(x, y);
+      v128_store(dst.cast::<v128>(), xy01);
+      v128_store(dst.add(2).cast::<v128>(), xy23);
+      dst = dst.add(4);
+      written += 4;
+      rem -= 4;
+    }
+  }
+  (written, t)
+}
+
+/// Bit-exact WASM `simd128` affine point transform (2 `Vec2`s per `f32x4`,
+/// identical rounding order to `Mat2x3::apply` when `m.is_affine()`).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+pub(crate) fn transform_points_affine_wasm(pts: &[Vec2], m: &Mat2x3) -> Vec<Vec2> {
+  use core::arch::wasm32::{f32x4, f32x4_add, f32x4_mul, i32x4_shuffle, v128, v128_load, v128_store};
+  let n = pts.len();
+  let mut out = Vec::with_capacity(n);
+  if n == 0 {
+    return out;
+  }
+  let mab = f32x4(m.a, m.b, m.a, m.b);
+  let mcd = f32x4(m.c, m.d, m.c, m.d);
+  let mtxy = f32x4(m.tx, m.ty, m.tx, m.ty);
+  let src_ptr = pts.as_ptr();
+  let dst_ptr = out.as_mut_ptr();
+  let mut i = 0usize;
+  // SAFETY: `out` has capacity `n`, `Vec2` is `#[repr(C)] { x: f32, y: f32 }` (8 bytes),
+  // and every `i + 2 <= n` reads/writes 16 bytes strictly in bounds before `set_len(n)`.
+  #[allow(unsafe_code)]
+  unsafe {
+    while i + 2 <= n {
+      let v = v128_load(src_ptr.add(i).cast::<v128>());
+      let px = i32x4_shuffle::<0, 0, 2, 2>(v, v);
+      let py = i32x4_shuffle::<1, 1, 3, 3>(v, v);
+      let res = f32x4_add(f32x4_add(f32x4_mul(mab, px), f32x4_mul(mcd, py)), mtxy);
+      v128_store(dst_ptr.add(i).cast::<v128>(), res);
+      i += 2;
+    }
+    if i < n {
+      let p = *src_ptr.add(i);
+      dst_ptr.add(i).write(Vec2::new(m.a * p.x + m.c * p.y + m.tx, m.b * p.x + m.d * p.y + m.ty));
+    }
+    out.set_len(n);
+  }
+  out
+}
+
+#[inline]
+fn flatten_cubic_with_coeff<const NEED_ANCHORS: bool>(out: &mut Vec<Vec2>, anchors: &mut Vec<bool>, p0: Vec2, c1: Vec2, c2: Vec2, p1: Vec2, coefficient: f32) {
+  let n = cubic_segments_with_coeff(p0, c1, c2, p1, coefficient);
+  if n == 1 {
+    out.push(p1);
+    if NEED_ANCHORS {
+      anchors.push(true);
+    }
+    return;
+  }
+  if n == 2 {
+    // Midpoint `t = 0.5`: `0.125*(p0 + p1) + 0.375*(c1 + c2)` — zero `fdiv`, zero loop.
+    let mid = Vec2::new(0.125 * (p0.x + p1.x) + 0.375 * (c1.x + c2.x), 0.125 * (p0.y + p1.y) + 0.375 * (c1.y + c2.y));
+    out.reserve(2);
+    let base = out.len();
+    // SAFETY: `out.reserve(2)` guarantees `base + 2 <= out.capacity()`.
+    #[allow(unsafe_code)]
+    unsafe {
+      let dst = out.as_mut_ptr().add(base);
+      dst.write(mid);
+      dst.add(1).write(p1);
+      out.set_len(base + 2);
+    }
+    if NEED_ANCHORS {
+      anchors.reserve(2);
+      let ab = anchors.len();
+      // SAFETY: `anchors.reserve(2)` guarantees `ab + 2 <= anchors.capacity()`.
+      #[allow(unsafe_code)]
+      unsafe {
+        let ap = anchors.as_mut_ptr().add(ab);
+        ap.write(false);
+        ap.add(1).write(true);
+        anchors.set_len(ab + 2);
+      }
+    }
+    return;
+  }
+  if n == 3 {
+    // Exact Bernstein weights at `t = 1/3, 2/3` — zero Horner setup, zero loop.
+    const INV27: f32 = 1.0 / 27.0;
+    let q1 = Vec2::new(
+      (8.0 * p0.x + 12.0 * c1.x + 6.0 * c2.x + p1.x) * INV27,
+      (8.0 * p0.y + 12.0 * c1.y + 6.0 * c2.y + p1.y) * INV27,
+    );
+    let q2 = Vec2::new(
+      (p0.x + 6.0 * c1.x + 12.0 * c2.x + 8.0 * p1.x) * INV27,
+      (p0.y + 6.0 * c1.y + 12.0 * c2.y + 8.0 * p1.y) * INV27,
+    );
+    out.reserve(3);
+    let base = out.len();
+    // SAFETY: `out.reserve(3)` guarantees `base + 3 <= out.capacity()`.
+    #[allow(unsafe_code)]
+    unsafe {
+      let dst = out.as_mut_ptr().add(base);
+      dst.write(q1);
+      dst.add(1).write(q2);
+      dst.add(2).write(p1);
+      out.set_len(base + 3);
+    }
+    if NEED_ANCHORS {
+      anchors.reserve(3);
+      let ab = anchors.len();
+      // SAFETY: `anchors.reserve(3)` guarantees `ab + 3 <= anchors.capacity()`.
+      #[allow(unsafe_code)]
+      unsafe {
+        let ap = anchors.as_mut_ptr().add(ab);
+        ap.write(false);
+        ap.add(1).write(false);
+        ap.add(2).write(true);
+        anchors.set_len(ab + 3);
+      }
+    }
+    return;
+  }
+  if n == 4 {
+    // Exact Bernstein weights at `t = 1/4, 1/2, 3/4` (exact powers of two).
+    const INV64: f32 = 1.0 / 64.0;
+    let q1 = Vec2::new(
+      (27.0 * (p0.x + c1.x) + 9.0 * c2.x + p1.x) * INV64,
+      (27.0 * (p0.y + c1.y) + 9.0 * c2.y + p1.y) * INV64,
+    );
+    let q2 = Vec2::new(0.125 * (p0.x + p1.x) + 0.375 * (c1.x + c2.x), 0.125 * (p0.y + p1.y) + 0.375 * (c1.y + c2.y));
+    let q3 = Vec2::new(
+      (p0.x + 9.0 * c1.x + 27.0 * (c2.x + p1.x)) * INV64,
+      (p0.y + 9.0 * c1.y + 27.0 * (c2.y + p1.y)) * INV64,
+    );
+    out.reserve(4);
+    let base = out.len();
+    // SAFETY: `out.reserve(4)` guarantees `base + 4 <= out.capacity()`.
+    #[allow(unsafe_code)]
+    unsafe {
+      let dst = out.as_mut_ptr().add(base);
+      dst.write(q1);
+      dst.add(1).write(q2);
+      dst.add(2).write(q3);
+      dst.add(3).write(p1);
+      out.set_len(base + 4);
+    }
+    if NEED_ANCHORS {
+      anchors.reserve(4);
+      let ab = anchors.len();
+      // SAFETY: `anchors.reserve(4)` guarantees `ab + 4 <= anchors.capacity()`.
+      #[allow(unsafe_code)]
+      unsafe {
+        let ap = anchors.as_mut_ptr().add(ab);
+        ap.cast::<u32>().write_unaligned(u32::from_ne_bytes([0, 0, 0, 1]));
+        anchors.set_len(ab + 4);
+      }
+    }
+    return;
+  }
+  const INV_SEGS: [f32; 17] = [
+    0.0,
+    1.0,
+    0.5,
+    1.0 / 3.0,
+    0.25,
+    0.2,
+    1.0 / 6.0,
+    1.0 / 7.0,
+    0.125,
+    1.0 / 9.0,
+    0.1,
+    1.0 / 11.0,
+    1.0 / 12.0,
+    1.0 / 13.0,
+    1.0 / 14.0,
+    1.0 / 15.0,
+    0.0625,
+  ];
+  let count = n - 1;
+  let step = if n < INV_SEGS.len() { INV_SEGS[n] } else { 1.0 / (n as i32) as f32 };
+  let mut t = step;
+  #[allow(unused_mut)]
+  let mut rem = count;
+  // Horner polynomial coefficients: `((a*t + b)*t + c)*t + d`.
+  let ax = -p0.x + 3.0 * (c1.x - c2.x) + p1.x;
+  let bx = 3.0 * (p0.x - 2.0 * c1.x + c2.x);
+  let cx = 3.0 * (c1.x - p0.x);
+  let dx = p0.x;
+  let ay = -p0.y + 3.0 * (c1.y - c2.y) + p1.y;
+  let by = 3.0 * (p0.y - 2.0 * c1.y + c2.y);
+  let cy = 3.0 * (c1.y - p0.y);
+  let dy = p0.y;
+  // Reserve once for all `n = count + 1` points to eliminate per-point capacity
+  // checks inside the curve evaluation loops.
+  out.reserve(n);
+  let base_len = out.len();
+  let mut written = 0usize;
+  let dst = out.as_mut_ptr();
+  // SAFETY: `out.reserve(n)` guarantees `base_len + n <= out.capacity()`, and
+  // we write exactly `count + 1 == n` initialized `Vec2`s before `set_len`.
+  #[allow(unsafe_code)]
+  unsafe {
+    #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+    if rem >= 8 && crate::simd::use_avx2() {
+      let (done, next_t) = eval_cubic_avx2_loop(dst.add(base_len + written), rem, t, step, ax, bx, cx, dx, ay, by, cy, dy);
+      written += done;
+      rem -= done;
+      t = next_t;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if rem >= 4 {
+      let (done, next_t) = eval_cubic_sse2_loop(dst.add(base_len + written), rem, t, step, ax, bx, cx, dx, ay, by, cy, dy);
+      written += done;
+      rem -= done;
+      t = next_t;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if rem >= 4 {
+      let (done, next_t) = eval_cubic_neon_loop(dst.add(base_len + written), rem, t, step, ax, bx, cx, dx, ay, by, cy, dy);
+      written += done;
+      rem -= done;
+      t = next_t;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if rem >= 4 {
+      let (done, next_t) = eval_cubic_wasm_loop(dst.add(base_len + written), rem, t, step, ax, bx, cx, dx, ay, by, cy, dy);
+      written += done;
+      rem -= done;
+      t = next_t;
+    }
+    for _ in 0..rem {
+      let x = ((ax * t + bx) * t + cx) * t + dx;
+      let y = ((ay * t + by) * t + cy) * t + dy;
+      dst.add(base_len + written).write(Vec2::new(x, y));
+      written += 1;
+      t += step;
+    }
+    dst.add(base_len + written).write(p1);
+    written += 1;
+    out.set_len(base_len + written);
+  }
+  if NEED_ANCHORS {
+    anchors.reserve(n);
+    let a_base = anchors.len();
+    // SAFETY: `anchors.reserve(n)` guarantees `a_base + count + 1 == a_base + n <= capacity`.
+    // Explicit 8/4/2/1-byte unaligned stores prevent LLVM LoopIdiomRecognize
+    // from lowering short counts into ~350k libc `memset(3 B)` PLT calls.
+    #[allow(unsafe_code)]
+    unsafe {
+      let mut ap = anchors.as_mut_ptr().add(a_base).cast::<u8>();
+      let mut rem_z = count;
+      if rem_z <= 16 {
+        if rem_z >= 8 {
+          ap.cast::<u64>().write_unaligned(0);
+          ap = ap.add(8);
+          rem_z -= 8;
+        }
+        if rem_z >= 8 {
+          ap.cast::<u64>().write_unaligned(0);
+          ap = ap.add(8);
+          rem_z -= 8;
+        }
+        if rem_z >= 4 {
+          ap.cast::<u32>().write_unaligned(0);
+          ap = ap.add(4);
+          rem_z -= 4;
+        }
+        if rem_z >= 2 {
+          ap.cast::<u16>().write_unaligned(0);
+          ap = ap.add(2);
+          rem_z -= 2;
+        }
+        if rem_z != 0 {
+          ap.write(0);
+          ap = ap.add(1);
+        }
+        ap.write(1);
+      } else {
+        core::ptr::write_bytes(ap, 0, count);
+        ap.add(count).write(1);
+      }
+      anchors.set_len(a_base + n);
+    }
+  }
 }
 
 /// Reverses a path's winding in place: vertex order flips and each
@@ -100,55 +603,106 @@ pub(crate) fn flatten_path(data: &PathData, m: &Mat2x3, tolerance: f32) -> Conto
 
 /// Flattens into a recycled contour, retaining its point and anchor vector
 /// capacities across frames. The output is identical to [`flatten_path`].
-pub(crate) fn flatten_path_reusing(data: &PathData, m: &Mat2x3, tolerance: f32, mut contour: Contour) -> Contour {
-  let n = data.vertices.len();
+pub(crate) fn flatten_path_reusing(data: &PathData, m: &Mat2x3, tolerance: f32, contour: Contour) -> Contour {
+  flatten_path_reusing_opt::<true>(data, m, tolerance, contour)
+}
+
+/// Like [`flatten_path_reusing`], but when `NEED_ANCHORS` is `false` (fill-only
+/// shape scopes with no strokes or round-corners), skips all `anchors` reserves
+/// and writes.
+pub(crate) fn flatten_path_reusing_opt<const NEED_ANCHORS: bool>(data: &PathData, m: &Mat2x3, tolerance: f32, contour: Contour) -> Contour {
+  flatten_slices_reusing_opt::<NEED_ANCHORS>(&data.vertices, &data.in_tangents, &data.out_tangents, data.closed, m, tolerance, contour)
+}
+
+fn flatten_slices_reusing_opt<const NEED_ANCHORS: bool>(
+  vertices: &[Vec2],
+  in_tangents: &[Vec2],
+  out_tangents: &[Vec2],
+  closed: bool,
+  m: &Mat2x3,
+  tolerance: f32,
+  mut contour: Contour,
+) -> Contour {
+  let n = vertices.len();
   contour.points.clear();
   contour.anchors.clear();
   contour.inv_lin = None;
   // Straight paths need one point per vertex, plus the closing endpoint.
   // Curves grow on demand under the flattener preflight budget.
-  contour.points.reserve_exact(n.saturating_add(1));
-  contour.anchors.reserve_exact(n.saturating_add(1));
+  contour.points.reserve(n.saturating_add(1));
+  if NEED_ANCHORS {
+    contour.anchors.reserve(n.saturating_add(1));
+  }
   if n == 0 {
     return contour;
   }
   let points = &mut contour.points;
   let anchors = &mut contour.anchors;
-  let vert = |i: usize| -> Vec2 { data.vertices.get(i).copied().unwrap_or(Vec2::ZERO) };
-  let tan_in = |i: usize| -> Vec2 { data.in_tangents.get(i).copied().unwrap_or(Vec2::ZERO) };
-  let tan_out = |i: usize| -> Vec2 { data.out_tangents.get(i).copied().unwrap_or(Vec2::ZERO) };
+  let vert = |i: usize| -> Vec2 { vertices.get(i).copied().unwrap_or(Vec2::ZERO) };
+  let tan_in = |i: usize| -> Vec2 { in_tangents.get(i).copied().unwrap_or(Vec2::ZERO) };
+  let tan_out = |i: usize| -> Vec2 { out_tangents.get(i).copied().unwrap_or(Vec2::ZERO) };
 
-  let first = m.apply(vert(0));
+  let affine = m.is_affine();
+  if !affine {
+    return flatten_slices_projective::<NEED_ANCHORS>(vertices, in_tangents, out_tangents, closed, m, tolerance, contour);
+  }
+  let (ma, mb, mc, md, mtx, mty) = (m.a, m.b, m.c, m.d, m.tx, m.ty);
+  let apply_pt = |p: Vec2| -> Vec2 { Vec2::new(ma * p.x + mc * p.y + mtx, mb * p.x + md * p.y + mty) };
+
+  let first = apply_pt(vert(0));
   points.push(first);
-  anchors.push(true);
-  let segs = if data.closed { n } else { n.saturating_sub(1) };
+  if NEED_ANCHORS {
+    anchors.push(true);
+  }
+  let segs = if closed { n } else { n.saturating_sub(1) };
+  let coefficient = 0.75 / tolerance.clamp(0.01, 4.0);
   let mut prev_dev = first;
+  let full_tangents = in_tangents.len() >= n && out_tangents.len() >= n;
   for s in 0..segs {
     let i0 = s;
     let i1 = if s + 1 == n { 0 } else { s + 1 };
-    let p0 = vert(i0);
-    let p1 = vert(i1);
-    let c1 = m.apply(Vec2::new(p0.x + tan_out(i0).x, p0.y + tan_out(i0).y));
-    let c2 = m.apply(Vec2::new(p1.x + tan_in(i1).x, p1.y + tan_in(i1).y));
-    let p1d = m.apply(p1);
-    let segment_start = points.len().saturating_sub(1);
-    // Straight-line fast path: zero tangents.
-    let t_out = tan_out(i0);
-    let t_in = tan_in(i1);
-    if t_out.x == 0.0 && t_out.y == 0.0 && t_in.x == 0.0 && t_in.y == 0.0 {
-      if p1d.x != prev_dev.x || p1d.y != prev_dev.y {
-        points.push(p1d);
-        anchors.push(true);
-      } else if let Some(last) = anchors.last_mut() {
-        *last = true;
+    let (p1, t_out, t_in) = if full_tangents {
+      // SAFETY: `i0 < n == vertices.len()`, `i1 < n`, and `full_tangents` guarantees
+      // `in_tangents.len() >= n` and `out_tangents.len() >= n`.
+      #[allow(unsafe_code)]
+      unsafe {
+        (*vertices.get_unchecked(i1), *out_tangents.get_unchecked(i0), *in_tangents.get_unchecked(i1))
       }
     } else {
-      flatten_cubic(points, anchors, prev_dev, c1, c2, p1d, tolerance);
+      (vert(i1), tan_out(i0), tan_in(i1))
+    };
+    let p1d = apply_pt(p1);
+    // Straight-line fast path: zero tangents skip transforming c1/c2.
+    let tan_bits = (t_out.x.to_bits() | t_out.y.to_bits() | t_in.x.to_bits() | t_in.y.to_bits()) & 0x7fff_ffff;
+    if tan_bits == 0 {
+      if p1d.x != prev_dev.x || p1d.y != prev_dev.y {
+        points.push(p1d);
+        if NEED_ANCHORS {
+          anchors.push(true);
+        }
+      } else if NEED_ANCHORS {
+        if let Some(last) = anchors.last_mut() {
+          *last = true;
+        }
+      }
+    } else {
+      let c1 = if ((t_out.x.to_bits() | t_out.y.to_bits()) & 0x7fff_ffff) == 0 {
+        prev_dev
+      } else {
+        Vec2::new(prev_dev.x + ma * t_out.x + mc * t_out.y, prev_dev.y + mb * t_out.x + md * t_out.y)
+      };
+      let c2 = if ((t_in.x.to_bits() | t_in.y.to_bits()) & 0x7fff_ffff) == 0 {
+        p1d
+      } else {
+        Vec2::new(p1d.x + ma * t_in.x + mc * t_in.y, p1d.y + mb * t_in.x + md * t_in.y)
+      };
+      let segment_start = points.len().saturating_sub(1);
+      flatten_cubic_with_coeff::<NEED_ANCHORS>(points, anchors, prev_dev, c1, c2, p1d, coefficient);
       // Open stroke caps use the first/last flattened chord direction.
       // Pin those chords to the authored cubic endpoint tangents so two
       // separately-authored butt-capped curves which meet C1-continuously
       // cannot expose a triangular gap from independent flattening.
-      if !data.closed && s == 0 && points.len() > segment_start + 1 {
+      if NEED_ANCHORS && !closed && s == 0 && points.len() > segment_start + 1 {
         let tangent = if (c1.x - prev_dev.x).abs() + (c1.y - prev_dev.y).abs() > 1e-6 {
           Vec2::new(c1.x - prev_dev.x, c1.y - prev_dev.y)
         } else {
@@ -156,7 +710,7 @@ pub(crate) fn flatten_path_reusing(data: &PathData, m: &Mat2x3, tolerance: f32, 
         };
         align_endpoint_chord(points, segment_start, segment_start + 1, tangent, false);
       }
-      if !data.closed && s + 1 == segs && points.len() > segment_start + 1 {
+      if NEED_ANCHORS && !closed && s + 1 == segs && points.len() > segment_start + 1 {
         let end = points.len() - 1;
         let tangent = if (p1d.x - c2.x).abs() + (p1d.y - c2.y).abs() > 1e-6 {
           Vec2::new(p1d.x - c2.x, p1d.y - c2.y)
@@ -166,6 +720,90 @@ pub(crate) fn flatten_path_reusing(data: &PathData, m: &Mat2x3, tolerance: f32, 
         align_endpoint_chord(points, end, end - 1, tangent, true);
       }
     }
+    prev_dev = p1d;
+  }
+  if ma == 1.0 && mb == 0.0 && mc == 0.0 && md == 1.0 {
+    contour.inv_lin = Some([1.0, 0.0, 0.0, 1.0]);
+  } else {
+    let det = ma * md - mb * mc;
+    if det.abs() < 1e-12 || !det.is_finite() {
+      contour.inv_lin = Some([1.0, 0.0, 0.0, 1.0]);
+    } else {
+      let inv = 1.0 / det;
+      contour.inv_lin = Some([md * inv, -mb * inv, -mc * inv, ma * inv]);
+    }
+  }
+  contour
+}
+
+#[cold]
+#[inline(never)]
+fn flatten_slices_projective<const NEED_ANCHORS: bool>(
+  vertices: &[Vec2],
+  in_tangents: &[Vec2],
+  out_tangents: &[Vec2],
+  closed: bool,
+  m: &Mat2x3,
+  tolerance: f32,
+  mut contour: Contour,
+) -> Contour {
+  let n = vertices.len();
+  let points = &mut contour.points;
+  let anchors = &mut contour.anchors;
+  let vert = |i: usize| -> Vec2 { vertices.get(i).copied().unwrap_or(Vec2::ZERO) };
+  let tan_in = |i: usize| -> Vec2 { in_tangents.get(i).copied().unwrap_or(Vec2::ZERO) };
+  let tan_out = |i: usize| -> Vec2 { out_tangents.get(i).copied().unwrap_or(Vec2::ZERO) };
+  let mut prev_local = vert(0);
+  let first = m.apply(prev_local);
+  points.push(first);
+  if NEED_ANCHORS {
+    anchors.push(true);
+  }
+  let segs = if closed { n } else { n.saturating_sub(1) };
+  let coefficient = 0.75 / tolerance.clamp(0.01, 4.0);
+  let mut prev_dev = first;
+  for s in 0..segs {
+    let i0 = s;
+    let i1 = if s + 1 == n { 0 } else { s + 1 };
+    let p1 = vert(i1);
+    let p1d = m.apply(p1);
+    let t_out = tan_out(i0);
+    let t_in = tan_in(i1);
+    if t_out.x == 0.0 && t_out.y == 0.0 && t_in.x == 0.0 && t_in.y == 0.0 {
+      if p1d.x != prev_dev.x || p1d.y != prev_dev.y {
+        points.push(p1d);
+        if NEED_ANCHORS {
+          anchors.push(true);
+        }
+      } else if NEED_ANCHORS {
+        if let Some(last) = anchors.last_mut() {
+          *last = true;
+        }
+      }
+    } else {
+      let c1 = m.apply(Vec2::new(prev_local.x + t_out.x, prev_local.y + t_out.y));
+      let c2 = m.apply(Vec2::new(p1.x + t_in.x, p1.y + t_in.y));
+      let segment_start = points.len().saturating_sub(1);
+      flatten_cubic_with_coeff::<NEED_ANCHORS>(points, anchors, prev_dev, c1, c2, p1d, coefficient);
+      if NEED_ANCHORS && !closed && s == 0 && points.len() > segment_start + 1 {
+        let tangent = if (c1.x - prev_dev.x).abs() + (c1.y - prev_dev.y).abs() > 1e-6 {
+          Vec2::new(c1.x - prev_dev.x, c1.y - prev_dev.y)
+        } else {
+          Vec2::new(c2.x - prev_dev.x, c2.y - prev_dev.y)
+        };
+        align_endpoint_chord(points, segment_start, segment_start + 1, tangent, false);
+      }
+      if NEED_ANCHORS && !closed && s + 1 == segs && points.len() > segment_start + 1 {
+        let end = points.len() - 1;
+        let tangent = if (p1d.x - c2.x).abs() + (p1d.y - c2.y).abs() > 1e-6 {
+          Vec2::new(p1d.x - c2.x, p1d.y - c2.y)
+        } else {
+          Vec2::new(p1d.x - c1.x, p1d.y - c1.y)
+        };
+        align_endpoint_chord(points, end, end - 1, tangent, true);
+      }
+    }
+    prev_local = p1;
     prev_dev = p1d;
   }
   let inv = m.inverse();
@@ -189,54 +827,94 @@ fn align_endpoint_chord(points: &mut [Vec2], endpoint: usize, neighbor: usize, t
 }
 
 /// Ellipse centered at `pos` with `size` (width/height), as 4 cubic arcs.
+#[cfg(test)]
 pub(crate) fn ellipse_contour(pos: Vec2, size: Vec2, reversed: bool, m: &Mat2x3, tolerance: f32) -> Contour {
+  ellipse_contour_reusing::<true>(pos, size, reversed, m, tolerance, Contour::default())
+}
+
+/// Zero-allocation stack-array ellipse flattening into a recycled [`Contour`]:
+/// eliminates 3 temporary `PathData` `Vec` allocations and reuses contour storage.
+pub(crate) fn ellipse_contour_reusing<const NEED_ANCHORS: bool>(pos: Vec2, size: Vec2, reversed: bool, m: &Mat2x3, tolerance: f32, contour: Contour) -> Contour {
   let rx = size.x * 0.5;
   let ry = size.y * 0.5;
   let (cx, cy) = (pos.x, pos.y);
   let kx = rx * KAPPA;
   let ky = ry * KAPPA;
   // Start at top, clockwise (matches AE/rlottie direction 1).
-  let verts = [Vec2::new(cx, cy - ry), Vec2::new(cx + rx, cy), Vec2::new(cx, cy + ry), Vec2::new(cx - rx, cy)];
-  let out_t = [Vec2::new(kx, 0.0), Vec2::new(0.0, ky), Vec2::new(-kx, 0.0), Vec2::new(0.0, -ky)];
-  let in_t = [Vec2::new(-kx, 0.0), Vec2::new(0.0, -ky), Vec2::new(kx, 0.0), Vec2::new(0.0, ky)];
-  let mut data = PathData {
-    vertices: verts.to_vec(),
-    in_tangents: in_t.to_vec(),
-    out_tangents: out_t.to_vec(),
-    closed: true,
-  };
+  let mut verts = [Vec2::new(cx, cy - ry), Vec2::new(cx + rx, cy), Vec2::new(cx, cy + ry), Vec2::new(cx - rx, cy)];
+  let mut out_t = [Vec2::new(kx, 0.0), Vec2::new(0.0, ky), Vec2::new(-kx, 0.0), Vec2::new(0.0, -ky)];
+  let mut in_t = [Vec2::new(-kx, 0.0), Vec2::new(0.0, -ky), Vec2::new(kx, 0.0), Vec2::new(0.0, ky)];
   if reversed {
-    reverse_path(&mut data);
+    verts.reverse();
+    in_t.reverse();
+    out_t.reverse();
+    core::mem::swap(&mut in_t, &mut out_t);
   }
-  flatten_path(&data, m, tolerance)
+  flatten_slices_reusing_opt::<NEED_ANCHORS>(&verts, &in_t, &out_t, true, m, tolerance, contour)
 }
 
 /// Axis-aligned (in local space) rounded rect centered at `pos`.
 pub(crate) fn rect_contour(pos: Vec2, size: Vec2, radius: f32, reversed: bool, m: &Mat2x3, tolerance: f32) -> Contour {
+  rect_contour_reusing::<true>(pos, size, radius, reversed, m, tolerance, Contour::default())
+}
+
+/// Zero-allocation stack-array rounded-rect flattening into a recycled [`Contour`].
+pub(crate) fn rect_contour_reusing<const NEED_ANCHORS: bool>(pos: Vec2, size: Vec2, radius: f32, reversed: bool, m: &Mat2x3, tolerance: f32, mut contour: Contour) -> Contour {
   let w = size.x.max(0.0);
   let h = size.y.max(0.0);
   let r = radius.clamp(0.0, 0.5 * w.min(h));
   let (l, t) = (pos.x - w * 0.5, pos.y - h * 0.5);
   let (rt, bt) = (l + w, t + h);
   if r <= 0.0 {
-    let pts = [Vec2::new(rt, t), Vec2::new(rt, bt), Vec2::new(l, bt), Vec2::new(l, t)];
-    let mut pts: Vec<Vec2> = pts.to_vec();
+    let mut pts = [Vec2::new(rt, t), Vec2::new(rt, bt), Vec2::new(l, bt), Vec2::new(l, t)];
     if reversed {
       pts.reverse();
     }
+    contour.points.clear();
+    contour.anchors.clear();
+    contour.points.reserve(4);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if m.is_affine() {
+      use core::arch::wasm32::{f32x4, f32x4_add, f32x4_mul, i32x4_shuffle, v128, v128_load, v128_store};
+      let mab = f32x4(m.a, m.b, m.a, m.b);
+      let mcd = f32x4(m.c, m.d, m.c, m.d);
+      let mtxy = f32x4(m.tx, m.ty, m.tx, m.ty);
+      // SAFETY: `pts` has 4 `#[repr(C)] Vec2`s (32 bytes) and `contour.points` reserved 4 slots.
+      #[allow(unsafe_code)]
+      unsafe {
+        let src = pts.as_ptr();
+        let dst = contour.points.as_mut_ptr();
+        let v0 = v128_load(src.cast::<v128>());
+        let v1 = v128_load(src.add(2).cast::<v128>());
+        let r0 = f32x4_add(
+          f32x4_add(f32x4_mul(mab, i32x4_shuffle::<0, 0, 2, 2>(v0, v0)), f32x4_mul(mcd, i32x4_shuffle::<1, 1, 3, 3>(v0, v0))),
+          mtxy,
+        );
+        let r1 = f32x4_add(
+          f32x4_add(f32x4_mul(mab, i32x4_shuffle::<0, 0, 2, 2>(v1, v1)), f32x4_mul(mcd, i32x4_shuffle::<1, 1, 3, 3>(v1, v1))),
+          mtxy,
+        );
+        v128_store(dst.cast::<v128>(), r0);
+        v128_store(dst.add(2).cast::<v128>(), r1);
+        contour.points.set_len(4);
+      }
+      let inv = m.inverse();
+      contour.inv_lin = Some([inv.a, inv.b, inv.c, inv.d]);
+      return contour;
+    }
+    for p in pts {
+      contour.points.push(m.apply(p));
+    }
     let inv = m.inverse();
-    return Contour {
-      points: pts.iter().map(|p| m.apply(*p)).collect(),
-      anchors: Vec::new(),
-      inv_lin: Some([inv.a, inv.b, inv.c, inv.d]),
-    };
+    contour.inv_lin = Some([inv.a, inv.b, inv.c, inv.d]);
+    return contour;
   }
   let k = r * KAPPA;
   // Clockwise, STARTING on the right edge just below the top-right corner
   // arc — rlottie's addRoundRect does moveTo(x+w, y+ry/2), and the start
   // vertex is the origin for trim/dash parametrization (Paris swoosh bug:
   // starting at the top apex rotated every trim by a quarter corner arc).
-  let verts = [
+  let mut verts = [
     Vec2::new(rt, t + r),
     Vec2::new(rt, bt - r),
     Vec2::new(rt - r, bt),
@@ -246,7 +924,7 @@ pub(crate) fn rect_contour(pos: Vec2, size: Vec2, radius: f32, reversed: bool, m
     Vec2::new(l + r, t),
     Vec2::new(rt - r, t),
   ];
-  let out_t = [
+  let mut out_t = [
     Vec2::ZERO,
     Vec2::new(0.0, k),
     Vec2::ZERO,
@@ -256,7 +934,7 @@ pub(crate) fn rect_contour(pos: Vec2, size: Vec2, radius: f32, reversed: bool, m
     Vec2::ZERO,
     Vec2::new(k, 0.0),
   ];
-  let in_t = [
+  let mut in_t = [
     Vec2::new(0.0, -k),
     Vec2::ZERO,
     Vec2::new(k, 0.0),
@@ -266,16 +944,13 @@ pub(crate) fn rect_contour(pos: Vec2, size: Vec2, radius: f32, reversed: bool, m
     Vec2::new(-k, 0.0),
     Vec2::ZERO,
   ];
-  let mut data = PathData {
-    vertices: verts.to_vec(),
-    in_tangents: in_t.to_vec(),
-    out_tangents: out_t.to_vec(),
-    closed: true,
-  };
   if reversed {
-    reverse_path(&mut data);
+    verts.reverse();
+    in_t.reverse();
+    out_t.reverse();
+    core::mem::swap(&mut in_t, &mut out_t);
   }
-  flatten_path(&data, m, tolerance)
+  flatten_slices_reusing_opt::<NEED_ANCHORS>(&verts, &in_t, &out_t, true, m, tolerance, contour)
 }
 
 /// Sutherland–Hodgman clip of a polygon to an arbitrary convex quad
@@ -296,20 +971,37 @@ pub(crate) fn seg_len_measured(dx: f32, dy: f32, inv: Option<[f32; 4]>) -> f32 {
   }
 }
 
+#[inline(always)]
 pub(crate) fn quad_contains_box(quad: &[Vec2; 4], x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+  let (lx, rx) = if x0 <= x1 {
+    (x0, x1)
+  } else if x1 < x0 {
+    (x1, x0)
+  } else {
+    return false;
+  };
+  let (ly, ry) = if y0 <= y1 {
+    (y0, y1)
+  } else if y1 < y0 {
+    (y1, y0)
+  } else {
+    return false;
+  };
   let area = (quad[1].x - quad[0].x) * (quad[2].y - quad[0].y) - (quad[2].x - quad[0].x) * (quad[1].y - quad[0].y);
   let sign = if area >= 0.0 { 1.0f32 } else { -1.0f32 };
-  for e in 0..4usize {
-    let (Some(&a), Some(&b)) = (quad.get(e), quad.get((e + 1) % 4)) else {
-      return false;
-    };
-    let (ex, ey) = (b.x - a.x, b.y - a.y);
-    let inside = |px: f32, py: f32| sign * (ex * (py - a.y) - ey * (px - a.x)) >= 0.0;
-    if !(inside(x0, y0) && inside(x1, y0) && inside(x0, y1) && inside(x1, y1)) {
-      return false;
-    }
+  #[inline(always)]
+  fn edge_ok(a: Vec2, b: Vec2, sign: f32, lx: f32, ly: f32, rx: f32, ry: f32) -> bool {
+    let sx = sign * (b.x - a.x);
+    let sy = sign * (b.y - a.y);
+    // Minimize `sx * (py - a.y) - sy * (px - a.x)` over `[lx, rx] × [ly, ry]`.
+    let px = if sy > 0.0 { rx } else { lx };
+    let py = if sx < 0.0 { ry } else { ly };
+    sx * (py - a.y) - sy * (px - a.x) >= 0.0
   }
-  true
+  edge_ok(quad[0], quad[1], sign, lx, ly, rx, ry)
+    && edge_ok(quad[1], quad[2], sign, lx, ly, rx, ry)
+    && edge_ok(quad[2], quad[3], sign, lx, ly, rx, ry)
+    && edge_ok(quad[3], quad[0], sign, lx, ly, rx, ry)
 }
 
 pub(crate) fn clip_to_quad(c: &Contour, quad: &[Vec2; 4], budget: &crate::renderer::frame::budget::Budget) -> crate::Result<Contour> {
@@ -320,54 +1012,47 @@ pub(crate) fn clip_to_quad(c: &Contour, quad: &[Vec2; 4], budget: &crate::render
   let mut pts = Vec::new();
   pts.try_reserve_exact(c.points.len()).map_err(|_| crate::Error::LimitExceeded(crate::Limit::RenderMemory))?;
   pts.extend_from_slice(&c.points);
+  let mut out: Vec<Vec2> = Vec::new();
   for e in 0..4usize {
     if pts.len() < 3 {
       return Ok(Contour::default());
     }
-    let a = match quad.get(e) {
-      Some(p) => *p,
-      None => break,
-    };
-    let b = match quad.get((e + 1) % 4) {
-      Some(p) => *p,
-      None => break,
-    };
+    let a = quad[e];
+    let b = quad[(e + 1) & 3];
     let (ex, ey) = (b.x - a.x, b.y - a.y);
-    let inside = |p: &Vec2| -> bool { sign * (ex * (p.y - a.y) - ey * (p.x - a.x)) >= 0.0 };
-    let intersect = |p: &Vec2, q: &Vec2| -> Vec2 {
-      let dpx = q.x - p.x;
-      let dpy = q.y - p.y;
-      let denom = ex * dpy - ey * dpx;
-      if denom.abs() < 1e-12 {
-        return *q;
-      }
-      let t = (ex * (a.y - p.y) - ey * (a.x - p.x)) / denom;
-      Vec2::new(p.x + dpx * t.clamp(0.0, 1.0), p.y + dpy * t.clamp(0.0, 1.0))
-    };
-    if pts.iter().all(&inside) {
+    let inside = |p: Vec2| -> bool { sign * (ex * (p.y - a.y) - ey * (p.x - a.x)) >= 0.0 };
+    if pts.iter().all(|&p| inside(p)) {
       continue;
     }
     let maximum = pts.len().saturating_mul(2);
     budget.points(maximum)?;
-    let mut out: Vec<Vec2> = Vec::new();
-    out.try_reserve_exact(maximum).map_err(|_| crate::Error::LimitExceeded(crate::Limit::RenderMemory))?;
-    for (i, cur) in pts.iter().enumerate() {
-      let prev = match i.checked_sub(1).and_then(|j| pts.get(j)).or_else(|| pts.last()) {
-        Some(p) => p,
-        None => break,
-      };
-      let cur_in = inside(cur);
-      let prev_in = inside(prev);
-      if cur_in {
-        if !prev_in {
-          out.push(intersect(prev, cur));
-        }
-        out.push(*cur);
-      } else if prev_in {
-        out.push(intersect(prev, cur));
-      }
+    out.clear();
+    if out.capacity() < maximum {
+      out.try_reserve_exact(maximum - out.capacity()).map_err(|_| crate::Error::LimitExceeded(crate::Limit::RenderMemory))?;
     }
-    pts = out;
+    let mut prev = *pts.last().unwrap();
+    let mut prev_in = inside(prev);
+    for &cur in &pts {
+      let cur_in = inside(cur);
+      if cur_in != prev_in {
+        let dpx = cur.x - prev.x;
+        let dpy = cur.y - prev.y;
+        let denom = ex * dpy - ey * dpx;
+        let inter = if denom.abs() < 1e-12 {
+          cur
+        } else {
+          let t = ((ex * (a.y - prev.y) - ey * (a.x - prev.x)) / denom).clamp(0.0, 1.0);
+          Vec2::new(prev.x + dpx * t, prev.y + dpy * t)
+        };
+        out.push(inter);
+      }
+      if cur_in {
+        out.push(cur);
+      }
+      prev = cur;
+      prev_in = cur_in;
+    }
+    core::mem::swap(&mut pts, &mut out);
   }
   Ok(Contour {
     points: pts,
@@ -383,11 +1068,12 @@ pub(crate) fn clip_contour(c: &Contour, w: f32, h: f32, budget: &crate::renderer
   let mut pts = Vec::new();
   pts.try_reserve_exact(c.points.len()).map_err(|_| crate::Error::LimitExceeded(crate::Limit::RenderMemory))?;
   pts.extend_from_slice(&c.points);
+  let mut out: Vec<Vec2> = Vec::new();
   for edge in 0..4u8 {
     if pts.len() < 3 {
       return Ok(Contour::default());
     }
-    let inside = |p: &Vec2| -> bool {
+    let inside = |p: Vec2| -> bool {
       match edge {
         0 => p.x >= 0.0,
         1 => p.x <= w,
@@ -395,48 +1081,44 @@ pub(crate) fn clip_contour(c: &Contour, w: f32, h: f32, budget: &crate::renderer
         _ => p.y <= h,
       }
     };
-    let intersect = |a: &Vec2, b: &Vec2| -> Vec2 {
-      let (bound_x, vertical) = match edge {
-        0 => (0.0, true),
-        1 => (w, true),
-        2 => (0.0, false),
-        _ => (h, false),
-      };
-      if vertical {
-        let t = if (b.x - a.x).abs() > 1e-9 { (bound_x - a.x) / (b.x - a.x) } else { 0.0 };
-        Vec2::new(bound_x, a.y + (b.y - a.y) * t)
-      } else {
-        let t = if (b.y - a.y).abs() > 1e-9 { (bound_x - a.y) / (b.y - a.y) } else { 0.0 };
-        Vec2::new(a.x + (b.x - a.x) * t, bound_x)
-      }
-    };
-    if pts.iter().all(&inside) {
+    if pts.iter().all(|&p| inside(p)) {
       continue;
     }
     let maximum = pts.len().saturating_mul(2);
     budget.points(maximum)?;
-    let mut out: Vec<Vec2> = Vec::new();
-    out.try_reserve_exact(maximum).map_err(|_| crate::Error::LimitExceeded(crate::Limit::RenderMemory))?;
-    for (i, cur) in pts.iter().enumerate() {
-      let prev = match i.checked_sub(1).and_then(|j| pts.get(j)) {
-        Some(p) => p,
-        None => match pts.last() {
-          Some(p) => p,
-          None => break,
-        },
-      };
-      let cur_in = inside(cur);
-      let prev_in = inside(prev);
-      if cur_in {
-        if !prev_in {
-          out.push(intersect(prev, cur));
-        }
-        out.push(*cur);
-      } else if prev_in {
-        out.push(intersect(prev, cur));
-      }
+    out.clear();
+    if out.capacity() < maximum {
+      out.try_reserve_exact(maximum - out.capacity()).map_err(|_| crate::Error::LimitExceeded(crate::Limit::RenderMemory))?;
     }
-    pts = out;
+    let (bound, vertical) = match edge {
+      0 => (0.0, true),
+      1 => (w, true),
+      2 => (0.0, false),
+      _ => (h, false),
+    };
+    let mut prev = *pts.last().unwrap();
+    let mut prev_in = inside(prev);
+    for &cur in &pts {
+      let cur_in = inside(cur);
+      if cur_in != prev_in {
+        let inter = if vertical {
+          let dx = cur.x - prev.x;
+          let t = if dx.abs() > 1e-9 { (bound - prev.x) / dx } else { 0.0 };
+          Vec2::new(bound, prev.y + (cur.y - prev.y) * t)
+        } else {
+          let dy = cur.y - prev.y;
+          let t = if dy.abs() > 1e-9 { (bound - prev.y) / dy } else { 0.0 };
+          Vec2::new(prev.x + (cur.x - prev.x) * t, bound)
+        };
+        out.push(inter);
+      }
+      if cur_in {
+        out.push(cur);
+      }
+      prev = cur;
+      prev_in = cur_in;
+    }
+    core::mem::swap(&mut pts, &mut out);
   }
   Ok(Contour {
     points: pts,
@@ -457,22 +1139,24 @@ pub(crate) fn extract_by_length(points: &[Vec2], anchors: &[bool], closed: bool,
     return (out, out_anchor);
   }
   // Segment list (closed contours include the wrap segment).
-  let seg_count = if closed { points.len() } else { points.len() - 1 };
-  let mut lengths = Vec::with_capacity(seg_count);
+  let n = points.len();
+  let seg_count = if closed { n } else { n - 1 };
+  let mut stack_lens = [0.0f32; 128];
+  let mut heap_lens: Vec<f32> = Vec::new();
+  let lengths: &mut [f32] = if seg_count <= stack_lens.len() {
+    &mut stack_lens[..seg_count]
+  } else {
+    heap_lens.resize(seg_count, 0.0);
+    &mut heap_lens
+  };
   let mut total = 0.0f32;
-  for i in 0..seg_count {
-    let a = match points.get(i) {
-      Some(p) => *p,
-      None => break,
-    };
-    let b = match points.get(if i + 1 == points.len() { 0 } else { i + 1 }) {
-      Some(p) => *p,
-      None => break,
-    };
+  for (i, slot) in lengths.iter_mut().enumerate() {
+    let a = points[i];
+    let b = points[if i + 1 == n { 0 } else { i + 1 }];
     // Trim arclength is measured in LOCAL space (rlottie trims
     // localPath()): under non-uniform scale device fractions diverge.
     let len = seg_len_measured(b.x - a.x, b.y - a.y, inv);
-    lengths.push(len);
+    *slot = len;
     total += len;
   }
   if !(total > 1e-6) || !total.is_finite() {
@@ -485,52 +1169,44 @@ pub(crate) fn extract_by_length(points: &[Vec2], anchors: &[bool], closed: bool,
     return (out, out_anchor);
   }
 
+  let est = ((span / total) * (seg_count as f32)) as usize + 4;
+  out.reserve(est.min(seg_count + 2));
+  out_anchor.reserve(est.min(seg_count + 2));
   let mut walked = 0.0f32;
-  let mut emitted = 0.0f32;
   // Walk up to twice around for wrapped ranges on closed contours.
   let rounds = if closed { 2 } else { 1 };
-  'outer: for round in 0..rounds {
-    for i in 0..seg_count {
-      let seg_len = match lengths.get(i) {
-        Some(&l) if l > 0.0 => l,
-        _ => continue,
-      };
-      let a = match points.get(i) {
-        Some(p) => *p,
-        None => continue,
-      };
-      let b = match points.get(if i + 1 == points.len() { 0 } else { i + 1 }) {
-        Some(p) => *p,
-        None => continue,
-      };
-      let seg_start = walked;
-      let seg_end = walked + seg_len;
-      walked = seg_end;
-      let global_off = round as f32 * total;
-      let s0 = (start - global_off).max(seg_start - global_off) + global_off;
-      // Overlap of [start,end] with this segment occurrence.
-      let occ_start = seg_start + 0.0;
-      let occ_end = seg_end;
+  'outer: for _round in 0..rounds {
+    for (i, &seg_len) in lengths.iter().enumerate() {
+      if !(seg_len > 0.0) {
+        continue;
+      }
+      let next_i = if i + 1 == n { 0 } else { i + 1 };
+      let a = points[i];
+      let b = points[next_i];
+      let occ_start = walked;
+      let occ_end = walked + seg_len;
+      walked = occ_end;
       let lo = start.max(occ_start);
       let hi = end.min(occ_end);
-      let _ = (s0, emitted);
       if hi <= lo {
         if occ_start > end {
           break 'outer;
         }
         continue;
       }
-      let t0 = (lo - occ_start) / seg_len;
-      let t1 = (hi - occ_start) / seg_len;
-      let p0 = Vec2::new(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0);
-      let p1 = Vec2::new(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1);
+      let inv_seg = 1.0 / seg_len;
+      let t0 = (lo - occ_start) * inv_seg;
+      let t1 = (hi - occ_start) * inv_seg;
+      let dx = b.x - a.x;
+      let dy = b.y - a.y;
+      let p0 = Vec2::new(a.x + dx * t0, a.y + dy * t0);
+      let p1 = Vec2::new(a.x + dx * t1, a.y + dy * t1);
       if out.is_empty() {
         out.push(p0);
         out_anchor.push(t0 <= 1e-6 && anchor_of(i));
       }
       out.push(p1);
-      out_anchor.push(t1 >= 1.0 - 1e-6 && anchor_of(if i + 1 == points.len() { 0 } else { i + 1 }));
-      emitted += hi - lo;
+      out_anchor.push(t1 >= 1.0 - 1e-6 && anchor_of(next_i));
       if end <= occ_end {
         break 'outer;
       }
@@ -610,45 +1286,42 @@ pub(crate) fn round_polyline_corners(c: &Contour, closed: bool, radius: f32) -> 
       out.push(*p);
     }
   }
+  let first_prev = if closed { pts[n - 1] } else { pts[0] };
+  let first_here = if closed { pts[0] } else { pts[1] };
+  let mut d0 = Vec2::new(first_here.x - first_prev.x, first_here.y - first_prev.y);
+  let mut l0 = (d0.x * d0.x + d0.y * d0.y).sqrt();
   for i in range {
-    let prev = match pts.get(if i == 0 { n - 1 } else { i - 1 }) {
-      Some(p) => *p,
-      None => continue,
-    };
-    let here = match pts.get(i) {
-      Some(p) => *p,
-      None => continue,
-    };
-    let next = match pts.get(if i + 1 == n { 0 } else { i + 1 }) {
-      Some(p) => *p,
-      None => continue,
-    };
-    let d0 = Vec2::new(here.x - prev.x, here.y - prev.y);
+    let here = pts[i];
+    let next = pts[if i + 1 == n { 0 } else { i + 1 }];
     let d1 = Vec2::new(next.x - here.x, next.y - here.y);
-    let l0 = (d0.x * d0.x + d0.y * d0.y).sqrt();
     let l1 = (d1.x * d1.x + d1.y * d1.y).sqrt();
     if l0 < 1e-6 || l1 < 1e-6 {
       out.push(here);
+      d0 = d1;
+      l0 = l1;
       continue;
     }
     let cos_turn = (d0.x * d1.x + d0.y * d1.y) / (l0 * l1);
     if cos_turn > 0.985 {
       out.push(here);
+      d0 = d1;
+      l0 = l1;
       continue;
     }
-    let radius = radius.min(l0 * 0.5).min(l1 * 0.5);
-    let a = Vec2::new(here.x - d0.x / l0 * radius, here.y - d0.y / l0 * radius);
-    let b = Vec2::new(here.x + d1.x / l1 * radius, here.y + d1.y / l1 * radius);
+    let r = radius.min(l0 * 0.5).min(l1 * 0.5);
+    let inv0 = r / l0;
+    let inv1 = r / l1;
+    let a = Vec2::new(here.x - d0.x * inv0, here.y - d0.y * inv0);
+    let b = Vec2::new(here.x + d1.x * inv1, here.y + d1.y * inv1);
+    out.reserve(5);
     out.push(a);
-    for step in 1..4 {
-      let t = step as f32 / 4.0;
-      let omt = 1.0 - t;
-      out.push(Vec2::new(
-        omt * omt * a.x + 2.0 * omt * t * here.x + t * t * b.x,
-        omt * omt * a.y + 2.0 * omt * t * here.y + t * t * b.y,
-      ));
-    }
+    // Exact quadratic Bezier at t = 1/4, 1/2, 3/4 (exact power-of-two weights).
+    out.push(Vec2::new(0.5625 * a.x + 0.375 * here.x + 0.0625 * b.x, 0.5625 * a.y + 0.375 * here.y + 0.0625 * b.y));
+    out.push(Vec2::new(0.25 * a.x + 0.5 * here.x + 0.25 * b.x, 0.25 * a.y + 0.5 * here.y + 0.25 * b.y));
+    out.push(Vec2::new(0.0625 * a.x + 0.375 * here.x + 0.5625 * b.x, 0.0625 * a.y + 0.375 * here.y + 0.5625 * b.y));
     out.push(b);
+    d0 = d1;
+    l0 = l1;
   }
   if !closed {
     if let Some(p) = pts.last() {
@@ -1038,6 +1711,142 @@ impl<'a> VDasher<'a> {
   }
 }
 
+/// AVX2 AoS bbox + Manhattan perimeter kernel for `RasterMetrics::new` (4 `Vec2`s/iter,
+/// no deinterleave, NaN-ignoring min/max matching `f32::min`/`f32::max`, NaN/Inf-propagating perim).
+#[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+///
+/// # Safety
+///
+/// The running CPU must support AVX2 (callers check `crate::simd::use_avx2()`). Loads are bounded by `1 <=
+/// i && i + 4 <= pts.len()`; no memory precondition.
+unsafe fn raster_metrics_avx2(pts: &[Vec2], x0: &mut f32, y0: &mut f32, x1: &mut f32, y1: &mut f32, perim: &mut f32) -> usize {
+  use core::arch::x86_64::{_mm256_add_ps, _mm256_andnot_ps, _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_set1_ps, _mm256_setr_ps, _mm256_storeu_ps, _mm256_sub_ps};
+  let len = pts.len();
+  let ptr = pts.as_ptr();
+  let mut i = 1usize;
+  // SAFETY: Caller verified AVX2 and `len >= 5`; `Vec2` is `#[repr(C)] { x: f32, y: f32 }`
+  // (8 bytes), so `i >= 1 && i + 4 <= len` ensures both `ptr.add(i)` and `ptr.add(i - 1)`
+  // have 8 readable `f32`s in bounds.
+  unsafe {
+    let mut min_xy = _mm256_setr_ps(*x0, *y0, *x0, *y0, *x0, *y0, *x0, *y0);
+    let mut max_xy = _mm256_setr_ps(*x1, *y1, *x1, *y1, *x1, *y1, *x1, *y1);
+    let mut perim_v = _mm256_set1_ps(0.0);
+    let sign_mask = _mm256_set1_ps(-0.0);
+    while i + 4 <= len {
+      let cur = _mm256_loadu_ps(ptr.add(i).cast::<f32>());
+      let prv = _mm256_loadu_ps(ptr.add(i - 1).cast::<f32>());
+      // Note operand order: x86 `_mm256_min_ps(cur, min_xy)` returns `min_xy` when `cur` is NaN,
+      // matching Rust `f32::min` / ARM64 `vminnmq_f32` (since `min_xy` is never NaN).
+      min_xy = _mm256_min_ps(cur, min_xy);
+      max_xy = _mm256_max_ps(cur, max_xy);
+      perim_v = _mm256_add_ps(perim_v, _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cur, prv)));
+      i += 4;
+    }
+    let mut mins = [0.0f32; 8];
+    let mut maxs = [0.0f32; 8];
+    let mut ps = [0.0f32; 8];
+    _mm256_storeu_ps(mins.as_mut_ptr(), min_xy);
+    _mm256_storeu_ps(maxs.as_mut_ptr(), max_xy);
+    _mm256_storeu_ps(ps.as_mut_ptr(), perim_v);
+    *x0 = mins[0].min(mins[2]).min(mins[4].min(mins[6]));
+    *y0 = mins[1].min(mins[3]).min(mins[5].min(mins[7]));
+    *x1 = maxs[0].max(maxs[2]).max(maxs[4].max(maxs[6]));
+    *y1 = maxs[1].max(maxs[3]).max(maxs[5].max(maxs[7]));
+    *perim += (ps[0] + ps[1]) + (ps[2] + ps[3]) + (ps[4] + ps[5]) + (ps[6] + ps[7]);
+  }
+  i
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[allow(unsafe_code)]
+/// # Safety
+///
+/// SSE2 must be available (statically guaranteed by the `target_feature = "sse2"` cfg gate on this item).
+/// Loads are bounded by `1 <= i && i + 2 <= pts.len()`; no memory precondition.
+unsafe fn raster_metrics_sse2(pts: &[Vec2], x0: &mut f32, y0: &mut f32, x1: &mut f32, y1: &mut f32, perim: &mut f32) -> usize {
+  use core::arch::x86_64::{_mm_add_ps, _mm_andnot_ps, _mm_loadu_ps, _mm_max_ps, _mm_min_ps, _mm_set1_ps, _mm_setr_ps, _mm_storeu_ps, _mm_sub_ps};
+  let len = pts.len();
+  let ptr = pts.as_ptr();
+  let mut i = 1usize;
+  // SAFETY: SSE2 is statically enabled; `i >= 1 && i + 2 <= len` ensures 4 readable `f32`s
+  // at both `ptr.add(i)` and `ptr.add(i - 1)`.
+  unsafe {
+    let mut min_xy = _mm_setr_ps(*x0, *y0, *x0, *y0);
+    let mut max_xy = _mm_setr_ps(*x1, *y1, *x1, *y1);
+    let mut perim_v = _mm_set1_ps(0.0);
+    let sign_mask = _mm_set1_ps(-0.0);
+    while i + 2 <= len {
+      let cur = _mm_loadu_ps(ptr.add(i).cast::<f32>());
+      let prv = _mm_loadu_ps(ptr.add(i - 1).cast::<f32>());
+      min_xy = _mm_min_ps(cur, min_xy);
+      max_xy = _mm_max_ps(cur, max_xy);
+      perim_v = _mm_add_ps(perim_v, _mm_andnot_ps(sign_mask, _mm_sub_ps(cur, prv)));
+      i += 2;
+    }
+    let mut mins = [0.0f32; 4];
+    let mut maxs = [0.0f32; 4];
+    let mut ps = [0.0f32; 4];
+    _mm_storeu_ps(mins.as_mut_ptr(), min_xy);
+    _mm_storeu_ps(maxs.as_mut_ptr(), max_xy);
+    _mm_storeu_ps(ps.as_mut_ptr(), perim_v);
+    *x0 = mins[0].min(mins[2]);
+    *y0 = mins[1].min(mins[3]);
+    *x1 = maxs[0].max(maxs[2]);
+    *y1 = maxs[1].max(maxs[3]);
+    *perim += (ps[0] + ps[1]) + (ps[2] + ps[3]);
+  }
+  i
+}
+
+/// WASM `simd128` AoS bbox + Manhattan perimeter kernel for `RasterMetrics::new`
+/// (2 `Vec2`s/iter, exact NaN-ignoring `f32x4_pmin`/`f32x4_pmax` matching `f32::min`/`f32::max`).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+#[allow(unsafe_code)]
+///
+/// # Safety
+///
+/// `simd128` must be available (statically guaranteed by the `target_feature = "simd128"` cfg gate on this
+/// item); `pts` must be non-empty (`pts[0]` is read unconditionally).
+unsafe fn raster_metrics_wasm(pts: &[Vec2], x0: &mut f32, y0: &mut f32, x1: &mut f32, y1: &mut f32, perim: &mut f32) -> usize {
+  use core::arch::wasm32::{f32x4, f32x4_abs, f32x4_add, f32x4_extract_lane, f32x4_pmax, f32x4_pmin, f32x4_splat, f32x4_sub, i32x4_shuffle, v128, v128_load};
+  let len = pts.len();
+  let ptr = pts.as_ptr();
+  let mut i = 1usize;
+  // SAFETY: `simd128` is statically enabled and caller ensures `len >= 3`; `Vec2` is
+  // `#[repr(C)] { x: f32, y: f32 }` (8 bytes), so `i >= 1 && i + 2 <= len` guarantees
+  // 4 readable `f32`s at `ptr.add(i)`.
+  unsafe {
+    let p0 = *ptr;
+    let mut min_xy = f32x4(*x0, *y0, *x0, *y0);
+    let mut max_xy = f32x4(*x1, *y1, *x1, *y1);
+    let mut perim_v = f32x4_splat(0.0);
+    let mut prev_q = f32x4(0.0, 0.0, p0.x, p0.y);
+    while i + 2 <= len {
+      let cur = v128_load(ptr.add(i).cast::<v128>());
+      // WASM `f32x4_pmin(a, b)` = `(b < a) ? b : a` and `f32x4_pmax(a, b)` = `(a < b) ? b : a`,
+      // returning the non-NaN first operand `min_xy`/`max_xy` whenever `cur` is NaN,
+      // matching Rust `f32::min`/`f32::max`, x86 `_mm_min_ps(cur, min_xy)`, and ARM64 `vminnmq_f32`.
+      min_xy = f32x4_pmin(min_xy, cur);
+      max_xy = f32x4_pmax(max_xy, cur);
+      let prv = i32x4_shuffle::<2, 3, 4, 5>(prev_q, cur);
+      perim_v = f32x4_add(perim_v, f32x4_abs(f32x4_sub(cur, prv)));
+      prev_q = cur;
+      i += 2;
+    }
+    *x0 = f32x4_extract_lane::<0>(min_xy).min(f32x4_extract_lane::<2>(min_xy));
+    *y0 = f32x4_extract_lane::<1>(min_xy).min(f32x4_extract_lane::<3>(min_xy));
+    *x1 = f32x4_extract_lane::<0>(max_xy).max(f32x4_extract_lane::<2>(max_xy));
+    *y1 = f32x4_extract_lane::<1>(max_xy).max(f32x4_extract_lane::<3>(max_xy));
+    *perim += (f32x4_extract_lane::<0>(perim_v) + f32x4_extract_lane::<1>(perim_v))
+      + (f32x4_extract_lane::<2>(perim_v) + f32x4_extract_lane::<3>(perim_v));
+  }
+  i
+}
+
 /// Shared allocation/work estimate and raster-mode selection. Built once per
 /// uncached paint, then passed through to the backend.
 pub(crate) struct RasterMetrics {
@@ -1053,23 +1862,152 @@ impl RasterMetrics {
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     let mut perim = 0.0f32;
     let mut points = 0usize;
+    #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
+    let has_avx2 = crate::simd::use_avx2();
     for c in contours {
-      points = points.saturating_add(c.points.len());
-      let mut prev: Option<Vec2> = c.points.last().copied();
-      for p in &c.points {
+      let pts = c.points.as_slice();
+      let Some(&last) = pts.last() else {
+        continue;
+      };
+      let len = pts.len();
+      points = points.saturating_add(len);
+      let mut prev = last;
+      #[allow(unused_mut)]
+      let mut i = 0usize;
+      #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+      if len >= 3 {
+        let p0 = pts[0];
+        x0 = x0.min(p0.x);
+        y0 = y0.min(p0.y);
+        x1 = x1.max(p0.x);
+        y1 = y1.max(p0.y);
+        perim += (p0.x - last.x).abs() + (p0.y - last.y).abs();
+        #[cfg(feature = "cpu")]
+        let done = if len >= 5 && has_avx2 {
+          // SAFETY: `has_avx2` verified AVX2 via CPUID and `len >= 5`.
+          #[allow(unsafe_code)]
+          unsafe {
+            raster_metrics_avx2(pts, &mut x0, &mut y0, &mut x1, &mut y1, &mut perim)
+          }
+        } else {
+          // SAFETY: SSE2 is statically enabled and `len >= 3`.
+          #[allow(unsafe_code)]
+          unsafe {
+            raster_metrics_sse2(pts, &mut x0, &mut y0, &mut x1, &mut y1, &mut perim)
+          }
+        };
+        #[cfg(not(feature = "cpu"))]
+        let done = {
+          // SAFETY: SSE2 is statically enabled and `len >= 3`.
+          #[allow(unsafe_code)]
+          unsafe {
+            raster_metrics_sse2(pts, &mut x0, &mut y0, &mut x1, &mut y1, &mut perim)
+          }
+        };
+        i = done;
+        prev = pts[i - 1];
+      }
+      #[cfg(target_arch = "aarch64")]
+      if len >= 4 {
+        use core::arch::aarch64::{vabsq_f32, vaddq_f32, vaddvq_f32, vdupq_n_f32, vextq_f32, vld1q_f32, vmaxnmq_f32, vminnmq_f32, vsubq_f32};
+        let ptr = pts.as_ptr();
+        let p0 = pts[0];
+        x0 = x0.min(p0.x);
+        y0 = y0.min(p0.y);
+        x1 = x1.max(p0.x);
+        y1 = y1.max(p0.y);
+        perim += (p0.x - last.x).abs() + (p0.y - last.y).abs();
+        // SAFETY: `Vec2` is `#[repr(C)] { x: f32, y: f32 }` (8 bytes); `i >= 1 && i + 2 <= len`
+        // guarantees 4 readable `f32`s at `ptr.add(i)` with AoS `vld1q_f32` (no deinterleave).
+        #[allow(unsafe_code)]
+        unsafe {
+          let init_min = [x0, y0, x0, y0];
+          let init_max = [x1, y1, x1, y1];
+          let mut min_xy = vld1q_f32(init_min.as_ptr());
+          let mut max_xy = vld1q_f32(init_max.as_ptr());
+          let mut perim_v = vdupq_n_f32(0.0);
+          let mut prev_q = vld1q_f32([0.0f32, 0.0, p0.x, p0.y].as_ptr());
+          i = 1;
+          while i + 2 <= len {
+            let cur = vld1q_f32(ptr.add(i).cast::<f32>());
+            min_xy = vminnmq_f32(min_xy, cur);
+            max_xy = vmaxnmq_f32(max_xy, cur);
+            let prv = vextq_f32::<2>(prev_q, cur);
+            perim_v = vaddq_f32(perim_v, vabsq_f32(vsubq_f32(cur, prv)));
+            prev_q = cur;
+            i += 2;
+          }
+          let mut mins = [0.0f32; 4];
+          let mut maxs = [0.0f32; 4];
+          core::arch::aarch64::vst1q_f32(mins.as_mut_ptr(), min_xy);
+          core::arch::aarch64::vst1q_f32(maxs.as_mut_ptr(), max_xy);
+          x0 = mins[0].min(mins[2]);
+          y0 = mins[1].min(mins[3]);
+          x1 = maxs[0].max(maxs[2]);
+          y1 = maxs[1].max(maxs[3]);
+          perim += vaddvq_f32(perim_v);
+          prev = *ptr.add(i - 1);
+        }
+      }
+      #[cfg(all(feature = "cpu", target_arch = "arm"))]
+      if len >= 4 {
+        // Same lane layout and reduction order as the AArch64 path above.
+        let p0 = pts[0];
+        x0 = x0.min(p0.x);
+        y0 = y0.min(p0.y);
+        x1 = x1.max(p0.x);
+        y1 = y1.max(p0.y);
+        perim += (p0.x - last.x).abs() + (p0.y - last.y).abs();
+        let mut st = [x0, y0, x0, y0, x1, y1, x1, y1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, p0.x, p0.y];
+        let done = crate::simd::arm32_raster_metrics(pts, &mut st);
+        if done > 0 {
+          x0 = st[0].min(st[2]);
+          y0 = st[1].min(st[3]);
+          x1 = st[4].max(st[6]);
+          y1 = st[5].max(st[7]);
+          perim += (st[8] + st[9]) + (st[10] + st[11]);
+          i = done;
+          prev = pts[i - 1];
+        } else {
+          i = 1;
+          prev = p0;
+        }
+      }
+      #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+      if len >= 3 {
+        let p0 = pts[0];
+        x0 = x0.min(p0.x);
+        y0 = y0.min(p0.y);
+        x1 = x1.max(p0.x);
+        y1 = y1.max(p0.y);
+        perim += (p0.x - last.x).abs() + (p0.y - last.y).abs();
+        // SAFETY: `simd128` is statically enabled and `len >= 3`.
+        #[allow(unsafe_code)]
+        let done = unsafe { raster_metrics_wasm(pts, &mut x0, &mut y0, &mut x1, &mut y1, &mut perim) };
+        i = done;
+        prev = pts[i - 1];
+      }
+      for &p in &pts[i..] {
         x0 = x0.min(p.x);
         y0 = y0.min(p.y);
         x1 = x1.max(p.x);
         y1 = y1.max(p.y);
-        if let Some(q) = prev {
-          perim += (p.x - q.x).abs() + (p.y - q.y).abs();
-        }
-        prev = Some(*p);
+        perim += (p.x - prev.x).abs() + (p.y - prev.y).abs();
+        prev = p;
       }
     }
     Self { x0, y0, x1, y1, perim, points }
   }
   pub(crate) fn sparse(&self, canvas_px: usize) -> bool {
+    self.sparse_for(canvas_px, false)
+  }
+
+  /// Selects sparse `CellRaster` vs dense `Rasterizer` for a paint. On ARM64,
+  /// solid fills run a single-pass fused NEON `sweep_and_fill_solid_rows_neon`
+  /// (16-float cache-line zero-scan, no intermediate `cov` buffer), so dense
+  /// wins up to much larger/more complex shapes, while gradients still prefer
+  /// sparse spans (`gradient_row_spans`).
+  pub(crate) fn sparse_for(&self, canvas_px: usize, _is_solid: bool) -> bool {
     let Self { x0, y0, x1, y1, perim, .. } = *self;
     if !(x1 > x0 && y1 > y0) {
       return false;
@@ -1077,15 +2015,17 @@ impl RasterMetrics {
     if ((x1 - x0).max(y1 - y0)) <= 42.0 {
       return false;
     }
-    let density = if canvas_px <= 160 * 160 {
-      12.0
-    } else if canvas_px <= 448 * 448 {
-      18.0
+    #[cfg(target_arch = "aarch64")]
+    let density = if canvas_px <= 448 * 448 {
+      128.0
+    } else if canvas_px <= 1024 * 1024 {
+      64.0
     } else {
-      6.0
+      24.0
     };
-    let s = perim * density < (x1 - x0) * (y1 - y0);
-    s
+    #[cfg(not(target_arch = "aarch64"))]
+    let density = if canvas_px <= 448 * 448 { 64.0 } else { 8.0 };
+    perim * density < (x1 - x0) * (y1 - y0)
   }
 }
 

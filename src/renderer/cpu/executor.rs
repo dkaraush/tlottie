@@ -10,7 +10,9 @@ use crate::error::Error;
 use crate::error::Result;
 #[cfg(test)]
 use crate::geometry::flatten_path;
-use crate::geometry::{clip_contour, clip_to_quad, ellipse_contour, extract_by_length, flatten_path_reusing, polystar_path, quad_contains_box, rect_contour, round_polyline_corners, Contour};
+use crate::geometry::{
+  clip_contour, clip_to_quad, ellipse_contour_reusing, extract_by_length, flatten_path_reusing_opt, polystar_path, quad_contains_box, rect_contour_reusing, round_polyline_corners, Contour,
+};
 #[cfg(test)]
 use crate::limits::Limits;
 use crate::math::{Color, Mat2x3, Vec2};
@@ -22,6 +24,7 @@ use crate::model::{Composition, DashElement, FillRule, FloatList, GradientKind, 
 use crate::raster::Rasterizer;
 use crate::renderer::frame::renderer::{GradientLut, GRADIENT_LUT_SIZE};
 use crate::stroke::{stroke_polyline, StrokeSegment};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 /// Maximum group recursion while rendering (matches parse-side bound).
@@ -31,6 +34,19 @@ const MAX_RENDER_DEPTH: usize = crate::composition::parse::MAX_GROUP_DEPTH;
 /// Maximum precomp nesting during render.
 pub(crate) const MAX_PRECOMP_DEPTH: usize = 25;
 
+/// Backing storage for one entry on `CPURenderer`'s saved-layer stack.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurfaceKind {
+  /// Owned offscreen RGBA surface in `CPURenderer::surfaces`.
+  Rgba,
+  /// Owned offscreen alpha-only surface in `RenderScratch::alpha_surfaces`.
+  Alpha,
+  /// Zero-copy alias writing directly into the clean parent RGBA target
+  /// (root bitmap or empty parent offscreen surface). Nothing is pushed onto
+  /// `CPURenderer::surfaces` or `RenderScratch::alpha_surfaces`.
+  Direct,
+}
+
 /// Reusable render-time buffers: rasterizer accumulators, offscreen pixel
 /// planes, mask planes, gradient LUT memos. Owned by [`crate::CPURenderer`]
 /// (one per playing instance) so nothing is reallocated between frames —
@@ -39,22 +55,40 @@ pub(crate) const MAX_PRECOMP_DEPTH: usize = 25;
 #[derive(Default)]
 pub(crate) struct RenderScratch {
   pub(crate) budget: crate::renderer::frame::budget::Budget,
-  rasters: Vec<Rasterizer>,
-  cells_pool: Vec<CellRaster>,
+  rasters: Vec<Box<Rasterizer>>,
+  cells_pool: Vec<Box<CellRaster>>,
   #[cfg(test)]
   bufs_u32: Vec<Vec<u32>>,
   /// CPU frame-renderer surfaces are returned already transparent. Unlike
   /// general scratch planes, acquiring one therefore does not need to clear
   /// the full canvas again.
   surface_u32: Vec<Surface>,
+  /// Recycled alpha-only surfaces for `Alpha8Renderer` and `Alpha` /
+  /// `AlphaInverted` track-matte sources (4x smaller than RGBA `Surface`).
   surface_u8: Vec<Vec<u8>>,
+  /// Active stack of alpha-only surfaces owned by `CPURenderer` during
+  /// alpha/alpha-inverted track-matte source evaluation.
+  pub(crate) alpha_surfaces: Vec<Vec<u8>>,
+  /// Parallel stack to `CPURenderer::surface_dirty` / `surface_rows`:
+  /// identifies whether each saved layer lives in `CPURenderer::surfaces`,
+  /// `alpha_surfaces`, or directly aliases its clean parent RGBA target.
+  pub(crate) surface_kinds: Vec<SurfaceKind>,
+  /// Cached `(comp_ptr, has_luma_matte)` so `CPURenderer::save_layer` knows in
+  /// O(1) whether the composition can ever push an RGBA luma-matte source.
+  pub(crate) comp_luma_matte: (usize, bool),
+  /// Reusable row scratch for non-uniform gradient sampling into Alpha8
+  /// track-matte surfaces.
+  pub(crate) alpha_grad_row: Vec<u32>,
+  pub(crate) alpha_grad_buf: Vec<u8>,
   bufs_u8: Vec<Vec<u8>>,
-  /// Gradient LUT memoization: building a 1024-entry premultiplied table
-  /// from the stop list is pure, and stop values repeat across frames
-  /// (static gradients: every frame; animated: on hold segments and loop
-  /// repeats). Keyed by the exact input bits — no collision risk.
-  lut_cache: crate::compat::HashMap<Vec<u32>, GradientLut>,
-  lut_key: Vec<u32>,
+  /// Gradient LUT memoization: 4-way set-associative cache (`LUT_CACHE_CAP` =
+  /// 512 slots, lazily allocated on first gradient use) keyed directly by
+  /// `Hasher128` + exact bit equality. Hit-counter eviction protects static
+  /// gradients from 1-shot animated stops without full-cache clears.
+  lut_table: Option<Box<[LutCacheSet]>>,
+  /// 2-slot MRU index into `lut_table` (`(set << 2) | way`) bypassing hashing
+  /// when identical or alternating gradient stops repeat back-to-back.
+  lut_mru_idx: [u16; 2],
   /// Recycled contour point buffers: stroke pieces + fill snapshots draw
   /// from here and return after their paint executes (measured: 2,683
   /// piece allocations per 64px frame on stroke-heavy files).
@@ -66,6 +100,25 @@ pub(crate) struct RenderScratch {
   contour_pool: Vec<Contour>,
   /// Reused normalized stroke segments; stroke calls execute serially.
   stroke_segments: Vec<StrokeSegment>,
+  /// Reused deduplicated anchor flags for `stroke_polyline` (avoids per-contour
+  /// `Vec<bool>` heap allocation/free; bounded by `SEGMENT_REUSE_CAP`).
+  stroke_anchors: Vec<bool>,
+  /// Recycled mode-S span-capture and gradient-row scratch buffers for `Canvas`
+  /// (previously freshly allocated and freed on every `CPURenderer::draw` call).
+  pub(crate) canvas_span_buf: Vec<u64>,
+  pub(crate) canvas_row_cov: Vec<u8>,
+  pub(crate) canvas_row_ones: Vec<u8>,
+  /// Reused interpolation scratch for animated paths and gradient stop lists,
+  /// eliminating per-shape heap allocations inside `ShapeWalker::walk`.
+  pub(crate) path_buf: crate::model::PathData,
+  pub(crate) float_buf: crate::model::FloatList,
+  /// Recycled shape-layer arena and pending-job scratch vectors across layers.
+  pub(crate) shape_arena: Vec<(Contour, bool)>,
+  pub(crate) shape_pending: Vec<PendingJob>,
+  /// Side-table storage for gradient paints and dash arrays referenced by
+  /// compact `Copy` `PendingJob` indices (shrinks `PendingJob` from 160 B to 56 B).
+  pub(crate) pending_gradients: Vec<(GradientLut, u64, GradientMap)>,
+  pub(crate) pending_dashes: Vec<Vec<f32>>,
   /// Memoized per-layer staticness (keyed by the Layer's stable address
   /// inside the Arc'd Composition).
   #[cfg(test)]
@@ -92,7 +145,7 @@ pub(crate) struct RenderScratch {
 mod coverage;
 use coverage::*;
 pub(crate) use coverage::COV_ENTRY_MAX;
-pub(crate) use coverage::{mode_s_wins, pack_span, unpack_span, CovCache, CovEntry, PlaneData, SPAN_CAPTURE_MAX};
+pub(crate) use coverage::{mode_s_wins, mode_s_wins_solid, pack_span, unpack_span, CovCache, CovEntry, PlaneData, SPAN_CAPTURE_MAX};
 
 /// Bound on recycled point buffers (each typically 4-26 points).
 const PTS_POOL_CAP: usize = 4096;
@@ -123,10 +176,50 @@ enum ReplayJob {
 #[cfg(test)]
 const JOBS_CACHE_CAP: usize = 1024;
 
-/// Bound on memoized gradient LUTs (4 KB each). A composition rarely has
-/// more than a few dozen distinct gradients; continuously-animated stops
-/// would otherwise grow the map without bound, so overflow clears it.
+/// Bound on memoized gradient LUTs (4 KB each): 128 sets × 4 ways = 512 slots.
 const LUT_CACHE_CAP: usize = 512;
+const LUT_CACHE_WAYS: usize = 4;
+const LUT_CACHE_SETS: usize = LUT_CACHE_CAP / LUT_CACHE_WAYS;
+/// Cap on retained `Vec<f32>` stop-list capacity per cache slot after eviction.
+const LUT_STOP_REUSE_CAP: usize = 256;
+
+#[derive(Default)]
+struct LutCacheEntry {
+  hash1: u64,
+  color_count: usize,
+  op_bits: u32,
+  hits: u8,
+  stops: Vec<f32>,
+  lut: Option<GradientLut>,
+}
+
+#[derive(Default)]
+struct LutCacheSet {
+  tags: [u64; LUT_CACHE_WAYS],
+  evict_rr: u8,
+  entries: [LutCacheEntry; LUT_CACHE_WAYS],
+}
+
+#[inline(always)]
+fn stops_bits_eq(a: &[f32], b: &[f32]) -> bool {
+  a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+#[inline]
+fn hash_lut_inputs(color_count: usize, op_bits: u32, stop_slice: &[f32]) -> (u64, u64) {
+  let mut h = Hasher128::new();
+  h.mix_u64((u64::from(color_count as u32) << 32) | u64::from(op_bits));
+  h.mix(stop_slice.len() as u32);
+  let mut chunks = stop_slice.chunks_exact(2);
+  for pair in &mut chunks {
+    let w = u64::from(pair[0].to_bits()) | (u64::from(pair[1].to_bits()) << 32);
+    h.mix_u64(w);
+  }
+  if let Some(&tail) = chunks.remainder().first() {
+    h.mix(tail.to_bits());
+  }
+  (h.h1, h.h2)
+}
 
 /// Bound on pooled objects per kind — offscreen depth beyond this is rare
 /// (matte pairs + a couple of nested composites); excess simply frees.
@@ -155,36 +248,71 @@ impl RenderScratch {
         true
       }
     });
+    if self.path_buf.vertices.capacity() > CONTOUR_REUSE_POINT_CAP
+      || self.path_buf.in_tangents.capacity() > CONTOUR_REUSE_POINT_CAP
+      || self.path_buf.out_tangents.capacity() > CONTOUR_REUSE_POINT_CAP
+    {
+      self.path_buf = crate::model::PathData::default();
+    }
+    if self.float_buf.0.capacity() > CONTOUR_REUSE_POINT_CAP {
+      self.float_buf = crate::model::FloatList::default();
+    }
+    if self.shape_arena.capacity() > 1024 {
+      self.shape_arena = Vec::new();
+    }
+    if self.shape_pending.capacity() > 1024 {
+      self.shape_pending = Vec::new();
+    }
+    self.pending_gradients.clear();
+    if self.pending_gradients.capacity() > 256 {
+      self.pending_gradients = Vec::new();
+    }
+    self.pending_dashes.clear();
+    if self.pending_dashes.capacity() > 256 {
+      self.pending_dashes = Vec::new();
+    }
   }
 
-  pub(crate) fn take_raster(&mut self, w: usize, h: usize) -> Rasterizer {
+  #[cold]
+  #[inline(never)]
+  fn alloc_raster(w: usize, h: usize) -> Box<Rasterizer> {
+    Box::new(Rasterizer::new(w, h))
+  }
+
+  pub(crate) fn take_raster(&mut self, w: usize, h: usize) -> Box<Rasterizer> {
     match self.rasters.pop() {
       Some(mut r) => {
         r.reshape(w, h);
         r
       }
-      None => Rasterizer::new(w, h),
+      None => Self::alloc_raster(w, h),
     }
   }
 
-  pub(crate) fn put_raster(&mut self, mut r: Rasterizer) {
+  pub(crate) fn put_raster(&mut self, mut r: Box<Rasterizer>) {
     if self.rasters.len() < SCRATCH_POOL_CAP {
       r.reset();
       self.rasters.push(r);
     }
   }
 
-  pub(crate) fn take_cells(&mut self, w: usize, h: usize) -> CellRaster {
+  #[cold]
+  #[inline(never)]
+  fn alloc_cells(w: usize, h: usize) -> Box<CellRaster> {
+    Box::new(CellRaster::new(w, h))
+  }
+
+  pub(crate) fn take_cells(&mut self, w: usize, h: usize) -> Box<CellRaster> {
     match self.cells_pool.pop() {
       Some(mut c) => {
         c.reshape(w, h);
         c
       }
-      None => CellRaster::new(w, h),
+      None => Self::alloc_cells(w, h),
     }
   }
 
-  pub(crate) fn put_cells(&mut self, mut c: CellRaster) {
+  pub(crate) fn put_cells(&mut self, mut c: Box<CellRaster>) {
     if self.cells_pool.len() < SCRATCH_POOL_CAP {
       c.reset();
       self.cells_pool.push(c);
@@ -212,10 +340,40 @@ impl RenderScratch {
     surface
   }
 
-  pub(crate) fn put_surface_u8(&mut self, mut surface: Vec<u8>, width: usize, rows: &[RowBounds]) {
-    if width != 0 {
+  pub(crate) fn surface_u8_pool_has_room(&self) -> bool {
+    self.surface_u8.len() < SCRATCH_POOL_CAP
+  }
+
+  pub(crate) fn put_surface_u8_cleared(&mut self, surface: Vec<u8>) {
+    if self.surface_u8.len() < SCRATCH_POOL_CAP {
+      self.surface_u8.push(surface);
+    }
+  }
+
+  pub(crate) fn put_surface_u8(&mut self, surface: Vec<u8>, width: usize, rows: &[RowBounds]) {
+    let dirty = if rows.is_empty() || width == 0 {
+      DirtyBox::empty()
+    } else {
+      DirtyBox {
+        x0: 0,
+        y0: 0,
+        x1: width.saturating_sub(1),
+        y1: rows.len().saturating_sub(1),
+      }
+    };
+    self.put_surface_u8_dirty(surface, width, rows, dirty);
+  }
+
+  pub(crate) fn put_surface_u8_dirty(&mut self, mut surface: Vec<u8>, width: usize, rows: &[RowBounds], dirty: DirtyBox) {
+    if self.surface_u8.len() >= SCRATCH_POOL_CAP {
+      return;
+    }
+    if width != 0 && !dirty.is_empty() {
       let height = surface.len() / width;
-      for (y, row) in rows.iter().take(height).enumerate() {
+      let y0 = dirty.y0.min(height).min(rows.len());
+      let y1 = dirty.y1.saturating_add(1).min(height).min(rows.len());
+      for y in y0..y1 {
+        let row = rows[y];
         if !row.is_empty() {
           let start = y * width + row.x0.min(width);
           let end = y * width + row.x1.saturating_add(1).min(width);
@@ -225,9 +383,7 @@ impl RenderScratch {
         }
       }
     }
-    if self.surface_u8.len() < SCRATCH_POOL_CAP {
-      self.surface_u8.push(surface);
-    }
+    self.surface_u8.push(surface);
   }
 
   pub(crate) fn take_surface_u32(&mut self, n: usize) -> Surface {
@@ -236,21 +392,37 @@ impl RenderScratch {
     b
   }
 
-  pub(crate) fn put_surface_u32(&mut self, mut b: Surface, width: usize, rows: &[RowBounds]) {
-    if width != 0 {
+  pub(crate) fn surface_u32_pool_has_room(&self) -> bool {
+    self.surface_u32.len() < SCRATCH_POOL_CAP
+  }
+
+  pub(crate) fn put_surface_u32_cleared(&mut self, b: Surface) {
+    if self.surface_u32.len() < SCRATCH_POOL_CAP {
+      self.surface_u32.push(b);
+    }
+  }
+
+  pub(crate) fn put_surface_u32_dirty(&mut self, mut b: Surface, width: usize, rows: &[RowBounds], dirty: DirtyBox) {
+    if self.surface_u32.len() >= SCRATCH_POOL_CAP {
+      return;
+    }
+    if width != 0 && !dirty.is_empty() {
       let height = b.len() / width;
-      for (y, &row) in rows.iter().take(height).enumerate() {
+      let y0 = dirty.y0.min(height).min(rows.len());
+      let y1 = dirty.y1.saturating_add(1).min(height).min(rows.len());
+      for y in y0..y1 {
+        let row = rows[y];
         if row.is_empty() {
           continue;
         }
         let x0 = row.x0.min(width);
         let x1 = row.x1.saturating_add(1).min(width);
-        b[y * width + x0..y * width + x1].fill(0);
+        if let Some(span) = b.get_mut(y * width + x0..y * width + x1) {
+          crate::simd::fill_u32_fast(span, 0);
+        }
       }
     }
-    if self.surface_u32.len() < SCRATCH_POOL_CAP {
-      self.surface_u32.push(b);
-    }
+    self.surface_u32.push(b);
   }
 
   /// Returns a length-`n` u8 buffer WITHOUT a full-length fill: contents are
@@ -290,6 +462,13 @@ impl RenderScratch {
     }
   }
 
+  #[inline(never)]
+  pub(crate) fn recycle_contours(&mut self, contours: Vec<Contour>) {
+    for c in contours {
+      self.put_pts(c.points);
+    }
+  }
+
   pub(crate) fn take_contour(&mut self) -> Contour {
     self.contour_pool.pop().unwrap_or_default()
   }
@@ -303,33 +482,126 @@ impl RenderScratch {
     }
   }
 
+  #[cold]
+  #[inline(never)]
+  fn init_lut_table(&mut self) -> Result<&mut [LutCacheSet]> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(LUT_CACHE_SETS)
+      .map_err(|_| crate::Error::LimitExceeded(crate::Limit::RenderMemory))?;
+    v.resize_with(LUT_CACHE_SETS, LutCacheSet::default);
+    Ok(self.lut_table.insert(v.into_boxed_slice()))
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn lut_for_miss(&mut self, stops: &crate::model::FloatList, color_count: usize, opacity: f32, op_bits: u32, h1: u64, h2: u64, set_idx: usize) -> Result<(GradientLut, u64)> {
+    let stop_slice = stops.0.as_slice();
+    let lut = build_gradient_lut(stops, color_count, opacity);
+    let Some(table) = self.lut_table.as_deref_mut() else {
+      return Ok((lut, h2));
+    };
+    let set = &mut table[set_idx];
+    let mut victim = 0usize;
+    let mut found_empty = false;
+    for way in 0..LUT_CACHE_WAYS {
+      if set.entries[way].lut.is_none() {
+        victim = way;
+        found_empty = true;
+        break;
+      }
+    }
+    if !found_empty {
+      let start = (set.evict_rr as usize) & (LUT_CACHE_WAYS - 1);
+      set.evict_rr = set.evict_rr.wrapping_add(1);
+      let mut min_hits = u8::MAX;
+      for off in 0..LUT_CACHE_WAYS {
+        let way = (start + off) & (LUT_CACHE_WAYS - 1);
+        let h = set.entries[way].hits;
+        if h < min_hits {
+          min_hits = h;
+          victim = way;
+          if h == 0 {
+            break;
+          }
+        }
+      }
+      if min_hits > 0 {
+        for way in 0..LUT_CACHE_WAYS {
+          if way != victim {
+            set.entries[way].hits >>= 1;
+          }
+        }
+      }
+    }
+    let entry = &mut set.entries[victim];
+    if entry.stops.capacity() > LUT_STOP_REUSE_CAP && stop_slice.len() <= LUT_STOP_REUSE_CAP {
+      entry.stops = Vec::new();
+    }
+    entry.stops.clear();
+    entry
+      .stops
+      .try_reserve(stop_slice.len())
+      .map_err(|_| crate::Error::LimitExceeded(crate::Limit::RenderMemory))?;
+    entry.stops.extend_from_slice(stop_slice);
+    entry.hash1 = h1;
+    entry.color_count = color_count;
+    entry.op_bits = op_bits;
+    entry.hits = 0;
+    entry.lut = Some(lut.clone());
+    set.tags[victim] = h2;
+    let flat_idx = ((set_idx << 2) | victim) as u16;
+    if self.lut_mru_idx[0] != flat_idx {
+      self.lut_mru_idx[1] = self.lut_mru_idx[0];
+      self.lut_mru_idx[0] = flat_idx;
+    }
+    Ok((lut, h2))
+  }
+
   /// Returns the LUT plus a 64-bit id of its exact inputs (used in the
   /// gradient source-plane cache key).
   fn lut_for(&mut self, stops: &crate::model::FloatList, color_count: usize, opacity: f32) -> Result<(GradientLut, u64)> {
-    self.lut_key.clear();
-    self
-      .lut_key
-      .try_reserve(stops.0.len().saturating_add(2))
-      .map_err(|_| crate::Error::LimitExceeded(crate::Limit::RenderMemory))?;
-    self.lut_key.push(color_count as u32);
-    self.lut_key.push(opacity.to_bits());
-    for v in &stops.0 {
-      self.lut_key.push(v.to_bits());
+    let op_bits = opacity.to_bits();
+    let stop_slice = stops.0.as_slice();
+    if self.lut_table.is_none() {
+      self.init_lut_table()?;
     }
-    let mut h = Hasher128::new();
-    for &w in &self.lut_key {
-      h.mix(w);
+    if let Some(table) = self.lut_table.as_deref_mut() {
+      for &mru_idx in &self.lut_mru_idx {
+        let set_idx = (mru_idx as usize) >> 2;
+        let way = (mru_idx as usize) & 3;
+        if let Some(set) = table.get_mut(set_idx) {
+          let entry = &mut set.entries[way];
+          if entry.color_count == color_count && entry.op_bits == op_bits && stops_bits_eq(&entry.stops, stop_slice) {
+            if let Some(ref lut) = entry.lut {
+              entry.hits = entry.hits.saturating_add(1);
+              return Ok((lut.clone(), set.tags[way]));
+            }
+          }
+        }
+      }
+      let (h1, h2) = hash_lut_inputs(color_count, op_bits, stop_slice);
+      let set_idx = (((h1 >> 32) ^ h1) as usize) & (LUT_CACHE_SETS - 1);
+      let set = &mut table[set_idx];
+      for way in 0..LUT_CACHE_WAYS {
+        if set.tags[way] == h2 {
+          let entry = &mut set.entries[way];
+          if entry.hash1 == h1 && entry.color_count == color_count && entry.op_bits == op_bits && stops_bits_eq(&entry.stops, stop_slice) {
+            if let Some(ref lut) = entry.lut {
+              entry.hits = entry.hits.saturating_add(2);
+              let flat_idx = ((set_idx << 2) | way) as u16;
+              if self.lut_mru_idx[0] != flat_idx {
+                self.lut_mru_idx[1] = self.lut_mru_idx[0];
+                self.lut_mru_idx[0] = flat_idx;
+              }
+              return Ok((lut.clone(), h2));
+            }
+          }
+        }
+      }
+      return self.lut_for_miss(stops, color_count, opacity, op_bits, h1, h2, set_idx);
     }
-    let id = h.finish() as u64;
-    if let Some(lut) = self.lut_cache.get(self.lut_key.as_slice()) {
-      return Ok((lut.clone(), id));
-    }
-    let lut = build_gradient_lut(stops, color_count, opacity);
-    if self.lut_cache.len() >= LUT_CACHE_CAP {
-      self.lut_cache.clear();
-    }
-    self.lut_cache.insert(self.lut_key.clone(), lut.clone());
-    Ok((lut, id))
+    let (h1, h2) = hash_lut_inputs(color_count, op_bits, stop_slice);
+    self.lut_for_miss(stops, color_count, opacity, op_bits, h1, h2, 0)
   }
 }
 
@@ -613,7 +885,7 @@ impl RenderCtx<'_> {
       LayerKind::Solid => {
         if let Some((sw, sh, color)) = layer.solid {
           let color = layer.color_override.unwrap_or(color);
-          let contour = rect_contour(Vec2::new(sw * 0.5, sh * 0.5), Vec2::new(sw, sh), 0.0, false, &m, self.curve_tolerance);
+          let contour = crate::geometry::rect_contour(Vec2::new(sw * 0.5, sh * 0.5), Vec2::new(sw, sh), 0.0, false, &m, self.curve_tolerance);
           let walker = ShapeWalker {
             scratch,
             frame,
@@ -843,18 +1115,13 @@ pub(crate) fn modulate(pixels: &mut [u32], mask: &[u8]) {
   }
 }
 
-/// Applies a matte source (`src`) onto `dst` premultiplied pixels.
-/// kind: 1 alpha, 2 inverted alpha, 3 luma, 4 inverted luma.
-pub(crate) fn apply_matte(dst: &mut [u32], src: &[u32], kind: u8, source_opacity: u8, order: crate::ChannelOrder) {
-  if kind == 1 || kind == 2 {
-    crate::simd::apply_matte_alpha(dst, src, source_opacity, kind == 2);
-    return;
-  }
+#[cold]
+#[inline(never)]
+fn apply_matte_luma_scalar(dst: &mut [u32], src: &[u32], inverted: bool, order: crate::ChannelOrder) {
   let (low_weight, high_weight) = match order {
     crate::ChannelOrder::Rgba => (299u32, 114u32),
     crate::ChannelOrder::Bgra => (114u32, 299u32),
   };
-  let inverted = kind != 3;
   for (d, &s) in dst.iter_mut().zip(src.iter()) {
     let p = *d;
     if p == 0 {
@@ -877,6 +1144,16 @@ pub(crate) fn apply_matte(dst: &mut [u32], src: &[u32], kind: u8, source_opacity
   }
 }
 
+/// Applies a matte source (`src`) onto `dst` premultiplied pixels.
+/// kind: 1 alpha, 2 inverted alpha, 3 luma, 4 inverted luma.
+pub(crate) fn apply_matte(dst: &mut [u32], src: &[u32], kind: u8, source_opacity: u8, order: crate::ChannelOrder) {
+  if kind == 1 || kind == 2 {
+    crate::simd::apply_matte_alpha(dst, src, source_opacity, kind == 2);
+    return;
+  }
+  apply_matte_luma_scalar(dst, src, kind != 3, order);
+}
+
 /// Luma of a premultiplied pixel, rlottie semantics: unpremultiply, then
 /// Rec.601 weights on the straight color (the matte's own alpha does not
 /// scale the luma).
@@ -897,34 +1174,146 @@ fn luma_premult_weights(p: u32, low_weight: u32, high_weight: u32) -> u32 {
   ((low * low_weight + g * 587 + high * high_weight) / 1000).min(255)
 }
 
-/// Composites premultiplied `src` over `dst` with a global opacity factor.
-/// Combined matrix of all ancestors of `layer` within `layers` (not
-/// including the layer itself). Cycle-safe: walks at most `layers.len()`.
-pub(crate) fn parent_chain_matrix(layers: &[Layer], layer: &Layer, frame: f32) -> Mat2x3 {
-  let mut chain: Vec<Mat2x3> = Vec::new();
-  let mut current = layer.parent;
-  let mut steps = 0usize;
-  while let Some(parent_ind) = current {
+#[inline(never)]
+fn parent_chain_matrix_multi(layers: &[Layer], first_m: Mat2x3, mut current: i32, frame: f32) -> Mat2x3 {
+  let mut stack = [Mat2x3::IDENTITY; 16];
+  stack[0] = first_m;
+  let mut stack_len = 1usize;
+  let mut overflow: Vec<Mat2x3> = Vec::new();
+  let mut steps = 1usize;
+  loop {
     steps += 1;
     if steps > layers.len() {
       break; // cycle; refuse to loop forever
     }
-    let Some(parent) = layers.iter().find(|l| l.index == parent_ind) else {
+    let Some(parent) = layers.iter().find(|l| l.index == current) else {
       break;
     };
-    let (m, _) = transform_at(&parent.transform, frame);
-    chain.push(m);
-    current = parent.parent;
+    let m = transform_matrix_at(&parent.transform, frame);
+    if let Some(slot) = stack.get_mut(stack_len) {
+      *slot = m;
+      stack_len += 1;
+    } else {
+      overflow.push(m);
+    }
+    let Some(next) = parent.parent else {
+      break;
+    };
+    current = next;
   }
   let mut result = Mat2x3::IDENTITY;
-  for m in chain.iter().rev() {
+  for m in overflow.iter().rev() {
     result = result.concat(*m);
+  }
+  if let Some(head) = stack.get(..stack_len) {
+    for m in head.iter().rev() {
+      result = result.concat(*m);
+    }
   }
   result
 }
 
+/// Composites premultiplied `src` over `dst` with a global opacity factor.
+/// Combined matrix of all ancestors of `layer` within `layers` (not
+/// including the layer itself). Cycle-safe: walks at most `layers.len()`.
+pub(crate) fn parent_chain_matrix(layers: &[Layer], layer: &Layer, frame: f32) -> Mat2x3 {
+  let Some(first_ind) = layer.parent else {
+    return Mat2x3::IDENTITY;
+  };
+  let Some(first_parent) = layers.iter().find(|l| l.index == first_ind) else {
+    return Mat2x3::IDENTITY;
+  };
+  let first_m = transform_matrix_at(&first_parent.transform, frame);
+  let Some(next) = first_parent.parent else {
+    return first_m;
+  };
+  parent_chain_matrix_multi(layers, first_m, next, frame)
+}
+
+#[cold]
+#[inline(never)]
+fn apply_auto_orient(layer: &Layer, frame: f32, m: Mat2x3) -> Mat2x3 {
+  let before = layer.transform.position.eval(frame - 0.5);
+  let after = layer.transform.position.eval(frame + 0.5);
+  let dx = after.x - before.x;
+  let dy = after.y - before.y;
+  if dx * dx + dy * dy < 1e-9 {
+    return m;
+  }
+  let angle = dy.atan2(dx).to_degrees();
+  let pos = layer.transform.position.eval(frame);
+  let extra = Mat2x3::translate(pos.x, pos.y).concat(Mat2x3::rotate(angle)).concat(Mat2x3::translate(-pos.x, -pos.y));
+  extra.concat(m)
+}
+
+/// Layer-level transform matrix only (avoids evaluating opacity when the caller
+/// already evaluated it or does not need it).
+#[inline]
+pub(crate) fn layer_matrix_at(layer: &Layer, frame: f32) -> Mat2x3 {
+  let m = transform_matrix_at(&layer.transform, frame);
+  if !layer.auto_orient {
+    return m;
+  }
+  apply_auto_orient(layer, frame, m)
+}
+
+#[cold]
+#[inline(never)]
+fn transform_matrix_3d(position: Vec2, rotation: f32, rotation_3d: &crate::model::Rotation3d, sx: f32, sy: f32, anchor: Vec2, frame: f32) -> Mat2x3 {
+  let mut m = Mat2x3::translate(position.x, position.y).concat(Mat2x3::rotate(rotation));
+  let (rotation_x, rotation_y) = (rotation_3d.x.eval(frame), rotation_3d.y.eval(frame));
+  if rotation_x != 0.0 || rotation_y != 0.0 {
+    m = m.concat(Mat2x3::rotate_y(rotation_y)).concat(Mat2x3::rotate_x(rotation_x));
+  }
+  m.concat(Mat2x3::scale(sx, sy)).concat(Mat2x3::translate(-anchor.x, -anchor.y))
+}
+
+/// Evaluates a Transform's matrix at a frame without evaluating opacity.
+pub(crate) fn transform_matrix_at(tf: &Transform, frame: f32) -> Mat2x3 {
+  if tf.is_static_identity {
+    return Mat2x3::IDENTITY;
+  }
+  let anchor = tf.anchor.eval(frame);
+  let position = tf.position.eval(frame);
+  let scale = tf.scale.eval(frame);
+  let rotation = tf.rotation.eval(frame);
+  let sx = scale.x / 100.0;
+  let sy = scale.y / 100.0;
+  if let Some(rotation_3d) = &tf.rotation_3d {
+    return transform_matrix_3d(position, rotation, rotation_3d, sx, sy, anchor, frame);
+  }
+  let neg_ax = -anchor.x;
+  let neg_ay = -anchor.y;
+  if rotation == 0.0 {
+    return Mat2x3 {
+      a: sx,
+      b: 0.0,
+      c: 0.0,
+      d: sy,
+      tx: sx * neg_ax + position.x,
+      ty: sy * neg_ay + position.y,
+      ..Mat2x3::IDENTITY
+    };
+  }
+  let (sin, cos) = rotation.to_radians().sin_cos();
+  let a = cos * sx;
+  let b = sin * sx;
+  let c = (-sin) * sy;
+  let d = cos * sy;
+  Mat2x3 {
+    a,
+    b,
+    c,
+    d,
+    tx: a * neg_ax + c * neg_ay + position.x,
+    ty: b * neg_ax + d * neg_ay + position.y,
+    ..Mat2x3::IDENTITY
+  }
+}
+
 /// Layer-level transform: adds auto-orient rotation from the position path
 /// derivative when the layer requests it.
+#[cfg(test)]
 pub(crate) fn layer_transform_at(layer: &Layer, frame: f32) -> (Mat2x3, f32) {
   let (m, opacity) = transform_at(&layer.transform, frame);
   if !layer.auto_orient {
@@ -948,25 +1337,15 @@ pub(crate) fn layer_transform_at(layer: &Layer, frame: f32) -> (Mat2x3, f32) {
 
 /// Evaluates a Transform at a frame into (matrix, opacity 0..=1).
 pub(crate) fn transform_at(tf: &Transform, frame: f32) -> (Mat2x3, f32) {
-  let anchor = tf.anchor.eval(frame);
-  let position = tf.position.eval(frame);
-  let scale = tf.scale.eval(frame);
-  let rotation = tf.rotation.eval(frame);
-  let opacity = (tf.opacity.eval(frame) / 100.0).clamp(0.0, 1.0);
+  if tf.is_static_identity {
+    return (Mat2x3::IDENTITY, 1.0);
+  }
   // NOTE: skew (sk/sa) is parsed but NOT applied — rlottie (patched and
   // upstream) never reads those fields; its matrix is translate·rotate·
   // scale·translate(−anchor) only. Applying AE-correct shear diverged on
   // every skewed file (contract review: transforms).
-  let mut m = Mat2x3::translate(position.x, position.y).concat(Mat2x3::rotate(rotation));
-  // 3D layer: like rlottie, the scaled layer turns around X, then Y, each
-  // seen in perspective, then Z (`rz`, read into `rotation`).
-  if let Some(rotation_3d) = &tf.rotation_3d {
-    let (rotation_x, rotation_y) = (rotation_3d.x.eval(frame), rotation_3d.y.eval(frame));
-    if rotation_x != 0.0 || rotation_y != 0.0 {
-      m = m.concat(Mat2x3::rotate_y(rotation_y)).concat(Mat2x3::rotate_x(rotation_x));
-    }
-  }
-  let m = m.concat(Mat2x3::scale(scale.x / 100.0, scale.y / 100.0)).concat(Mat2x3::translate(-anchor.x, -anchor.y));
+  let m = transform_matrix_at(tf, frame);
+  let opacity = (tf.opacity.eval(frame) / 100.0).clamp(0.0, 1.0);
   (m, opacity)
 }
 
@@ -985,7 +1364,7 @@ pub(crate) use gradient::{GradientMap, GradientMapKind};
 
 #[path = "../frame/evaluator.rs"]
 mod evaluator;
-pub(crate) use evaluator::{DrawJob, PendingJob, ShapeWalker};
+pub(crate) use evaluator::{ActiveRenderer, DrawJob, DynRenderer, PendingJob, ShapeWalker};
 
 #[cfg(test)]
 #[path = "tests/cov_cache.rs"]

@@ -68,14 +68,19 @@ pub unsafe extern "C" fn tlottie_free(ptr: *mut u8, len: usize) {
 /// filled).
 #[no_mangle]
 pub unsafe extern "C" fn tlottie_new(json_ptr: *const u8, json_len: usize) -> *mut Instance {
+  // SAFETY: same JSON contract as ours; the replacement array is null with length 0, which
+  // `tlottie_new_with_options` never dereferences.
   unsafe { tlottie_new_with_options(json_ptr, json_len, 0, core::ptr::null(), 0) }
 }
 
 /// Parses JSON with constructor-time Fitz and layer-prefix color options.
 ///
 /// # Safety
-/// All supplied wasm-memory byte ranges and the replacement array must be
-/// readable for the duration of this call.
+/// All supplied wasm-memory byte ranges must be readable and not mutated for
+/// the duration of this call: `json_ptr..+json_len`; if `replacements_len != 0`,
+/// `replacements_len` initialized `LayerColorReplacementAbi` entries at
+/// `replacements_ptr`; and each non-empty `layer_name_prefix..+len` range.
+/// Null pointers, misalignment and sizes above `isize::MAX` are rejected.
 #[no_mangle]
 pub unsafe extern "C" fn tlottie_new_with_options(
   json_ptr: *const u8,
@@ -100,11 +105,14 @@ pub unsafe extern "C" fn tlottie_new_with_options(
   {
     return core::ptr::null_mut();
   }
-  // SAFETY: caller contract — the range is a live allocation.
+  // SAFETY: non-null (checked), `u8` needs no alignment, `json_len <= isize::MAX` (checked);
+  // readability for the call is the caller contract.
   let json = unsafe { core::slice::from_raw_parts(json_ptr, json_len) };
   let raw_replacements = if replacements_len == 0 {
     &[]
   } else {
+    // SAFETY: non-null, aligned and `len * size_of <= isize::MAX` were checked above;
+    // readability of `replacements_len` initialized entries is the caller contract.
     unsafe { core::slice::from_raw_parts(replacements_ptr, replacements_len) }
   };
   let mut layer_color_replacements = Vec::new();
@@ -118,6 +126,8 @@ pub unsafe extern "C" fn tlottie_new_with_options(
     let bytes = if replacement.layer_name_prefix_len == 0 {
       &[]
     } else {
+      // SAFETY: non-null and `len <= isize::MAX` were checked just above; `u8` needs no
+      // alignment; readability is the caller contract.
       unsafe { core::slice::from_raw_parts(replacement.layer_name_prefix, replacement.layer_name_prefix_len) }
     };
     let Ok(prefix) = core::str::from_utf8(bytes) else {
@@ -160,7 +170,8 @@ pub unsafe extern "C" fn tlottie_drop(inst: *mut Instance) {
 /// `inst` must be a live instance from `tlottie_new`.
 #[no_mangle]
 pub unsafe extern "C" fn tlottie_width(inst: *const Instance) -> u32 {
-  // SAFETY: caller contract.
+  // SAFETY: null maps to `None`; otherwise caller contract: a live, aligned instance that is
+  // not being mutated concurrently.
   unsafe { inst.as_ref() }.map_or(0, |i| i.anim.composition().width)
 }
 
@@ -168,7 +179,8 @@ pub unsafe extern "C" fn tlottie_width(inst: *const Instance) -> u32 {
 /// `inst` must be a live instance from `tlottie_new`.
 #[no_mangle]
 pub unsafe extern "C" fn tlottie_height(inst: *const Instance) -> u32 {
-  // SAFETY: caller contract.
+  // SAFETY: null maps to `None`; otherwise caller contract: a live, aligned instance that is
+  // not being mutated concurrently.
   unsafe { inst.as_ref() }.map_or(0, |i| i.anim.composition().height)
 }
 
@@ -176,7 +188,8 @@ pub unsafe extern "C" fn tlottie_height(inst: *const Instance) -> u32 {
 /// `inst` must be a live instance from `tlottie_new`.
 #[no_mangle]
 pub unsafe extern "C" fn tlottie_frame_rate(inst: *const Instance) -> f32 {
-  // SAFETY: caller contract.
+  // SAFETY: null maps to `None`; otherwise caller contract: a live, aligned instance that is
+  // not being mutated concurrently.
   unsafe { inst.as_ref() }.map_or(0.0, |i| i.anim.composition().frame_rate)
 }
 
@@ -184,7 +197,8 @@ pub unsafe extern "C" fn tlottie_frame_rate(inst: *const Instance) -> f32 {
 /// `inst` must be a live instance from `tlottie_new`.
 #[no_mangle]
 pub unsafe extern "C" fn tlottie_frame_count(inst: *const Instance) -> u32 {
-  // SAFETY: caller contract.
+  // SAFETY: null maps to `None`; otherwise caller contract: a live, aligned instance that is
+  // not being mutated concurrently.
   unsafe { inst.as_ref() }.map_or(0, |i| i.anim.composition().frame_count())
 }
 
@@ -208,7 +222,8 @@ pub unsafe extern "C" fn tlottie_render(inst: *mut Instance, frame: f32, width: 
 /// `inst` must be a live instance from `tlottie_new`.
 #[no_mangle]
 pub unsafe extern "C" fn tlottie_render_with_options(inst: *mut Instance, frame: f32, width: u32, height: u32, antialias: u32, curve_tolerance: f32) -> *const u8 {
-  // SAFETY: caller contract.
+  // SAFETY: null maps to `None`; otherwise caller contract: a live, aligned instance with no
+  // other user, so a unique `&mut` is valid for this call.
   let Some(inst) = (unsafe { inst.as_mut() }) else {
     return core::ptr::null_mut();
   };
@@ -218,6 +233,9 @@ pub unsafe extern "C" fn tlottie_render_with_options(inst: *mut Instance, frame:
   let Ok(px) = crate::renderer::frame::budget::canvas_size(width, height) else {
     return core::ptr::null_mut();
   };
+  if px.checked_mul(4).is_none() {
+    return core::ptr::null_mut();
+  }
   // Resize-only: render() fully overwrites all px pixels, so re-zeroing
   // an already-sized buffer is pure memset waste (profiled ~1MB/frame).
   if inst.premultiplied_rgba.len() != px {
@@ -244,32 +262,53 @@ pub unsafe extern "C" fn tlottie_render_with_options(inst: *mut Instance, frame:
   {
     return core::ptr::null_mut();
   }
-  let Some(bytes) = px.checked_mul(4) else {
-    return core::ptr::null_mut();
-  };
-  // Same resize-only rationale: the conversion loop below writes every
-  // byte of the RGBA buffer.
-  if inst.rgba.len() != bytes {
-    inst.rgba.clear();
-    if inst.rgba.try_reserve_exact(bytes).is_err() {
-      return core::ptr::null_mut();
-    }
-    inst.rgba.resize(bytes, 0);
+  // On little-endian targets (including all wasm32), `u32` words packed as
+  // `0xAABBGGRR` are already `[R, G, B, A]` in memory. Un-premultiplying in
+  // place avoids allocating/zeroing a second `width*height*4` buffer and skips
+  // all-zero/all-opaque cache lines with zero memory writes.
+  #[cfg(target_endian = "little")]
+  {
+    crate::pixel::premultiplied_rgba_to_straight_in_place(&mut inst.premultiplied_rgba);
+    inst.premultiplied_rgba.as_ptr().cast::<u8>()
   }
-  crate::pixel::premultiplied_rgba_to_straight_slice(&inst.premultiplied_rgba, &mut inst.rgba);
-  inst.rgba.as_ptr()
+  #[cfg(not(target_endian = "little"))]
+  {
+    let Some(bytes) = px.checked_mul(4) else {
+      return core::ptr::null_mut();
+    };
+    if inst.rgba.len() != bytes {
+      inst.rgba.clear();
+      if inst.rgba.try_reserve_exact(bytes).is_err() {
+        return core::ptr::null_mut();
+      }
+      inst.rgba.resize(bytes, 0);
+    }
+    crate::pixel::premultiplied_rgba_to_straight_slice(&inst.premultiplied_rgba, &mut inst.rgba);
+    inst.rgba.as_ptr()
+  }
 }
 
 /// Renders directly into a `width * height` Alpha8 buffer owned by the
 /// instance. The returned pointer remains valid until the next render call.
+///
+/// # Safety
+/// `inst` must be null or a live instance from `tlottie_new` that is not being
+/// used by another call.
 #[no_mangle]
 pub unsafe extern "C" fn tlottie_render_alpha8(inst: *mut Instance, frame: f32, width: u32, height: u32, antialias: u32) -> *const u8 {
+  // SAFETY: this function has the same instance contract as the extended API.
   unsafe { tlottie_render_alpha8_with_options(inst, frame, width, height, antialias, RenderOptions::default().curve_tolerance) }
 }
 
 /// Like [`tlottie_render_alpha8`], with an explicit curve tolerance.
+///
+/// # Safety
+/// `inst` must be null or a live instance from `tlottie_new` that is not being
+/// used by another call.
 #[no_mangle]
 pub unsafe extern "C" fn tlottie_render_alpha8_with_options(inst: *mut Instance, frame: f32, width: u32, height: u32, antialias: u32, curve_tolerance: f32) -> *const u8 {
+  // SAFETY: null maps to `None`; otherwise caller contract: a live, aligned instance with no
+  // other user, so a unique `&mut` is valid for this call.
   let Some(inst) = (unsafe { inst.as_mut() }) else {
     return core::ptr::null();
   };
@@ -282,14 +321,25 @@ pub unsafe extern "C" fn tlottie_render_alpha8_with_options(inst: *mut Instance,
 /// Renders Alpha8 and expands it into straight-alpha RGBA8 using the constant
 /// RGB color encoded as `0x00RRGGBB`. The returned instance-owned buffer has
 /// `width * height * 4` bytes and is overwritten by the next render call.
+///
+/// # Safety
+/// `inst` must be null or a live instance from `tlottie_new` that is not being
+/// used by another call.
 #[no_mangle]
 pub unsafe extern "C" fn tlottie_render_alpha8_color(inst: *mut Instance, frame: f32, width: u32, height: u32, antialias: u32, color: u32) -> *const u8 {
+  // SAFETY: this function has the same instance contract as the extended API.
   unsafe { tlottie_render_alpha8_color_with_options(inst, frame, width, height, antialias, color, RenderOptions::default().curve_tolerance) }
 }
 
 /// Like [`tlottie_render_alpha8_color`], with an explicit curve tolerance.
+///
+/// # Safety
+/// `inst` must be null or a live instance from `tlottie_new` that is not being
+/// used by another call.
 #[no_mangle]
 pub unsafe extern "C" fn tlottie_render_alpha8_color_with_options(inst: *mut Instance, frame: f32, width: u32, height: u32, antialias: u32, color: u32, curve_tolerance: f32) -> *const u8 {
+  // SAFETY: null maps to `None`; otherwise caller contract: a live, aligned instance with no
+  // other user, so a unique `&mut` is valid for this call.
   let Some(inst) = (unsafe { inst.as_mut() }) else {
     return core::ptr::null();
   };

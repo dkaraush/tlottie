@@ -60,6 +60,7 @@ fn layer_with_masks(masks: Vec<Mask>) -> Layer {
     solid: None,
     time_remap: None,
     auto_orient: false,
+    has_anchor_consumer: false,
   }
 }
 

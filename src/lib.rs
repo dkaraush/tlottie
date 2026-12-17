@@ -35,7 +35,12 @@ mod no_std_runtime;
 #[cfg(all(not(feature = "std"), feature = "wasm", target_arch = "wasm32", not(test)))]
 mod wasm_runtime;
 
+#[cfg(any(not(feature = "std"), all(target_arch = "wasm32", target_os = "unknown"), test))]
+mod cache_map;
 mod compat;
+#[cfg(all(test, feature = "cpu"))]
+#[path = "tests/flood.rs"]
+mod flood;
 mod composition;
 mod error;
 mod math;
@@ -89,6 +94,39 @@ impl Composition {
 #[cfg(feature = "cpu")]
 pub use renderer::cpu::CPURenderer;
 
+/// Frees scratch memory cached across renderer instances (at most two
+/// rasterizer accumulators of up to ~1 MiB each, kept so new renderers do not
+/// page-fault fresh buffers on their first frame). Safe to call at any time
+/// from any thread; later renderers simply allocate again.
+#[cfg(feature = "cpu")]
+pub fn release_cached_memory() {
+  raster::release_cached_memory();
+}
+
 #[cfg(test)]
 #[path = "tests/dos.rs"]
 mod dos;
+
+#[cfg(test)]
+mod miri_corpus {
+  //! Miri-only driver: renders one real Lottie file (path in TLOTTIE_MIRI_FILE) at small odd/even sizes.
+  use crate::{CPURenderer, Composition, Limits, RenderOptions};
+  #[test]
+  #[ignore]
+  fn render_one_file() {
+    let Ok(path) = std::env::var("TLOTTIE_MIRI_FILE") else { return };
+    let json = std::fs::read(&path).unwrap();
+    let Ok(comp) = Composition::parse(&json, &Limits::default()) else { return };
+    let n = comp.frame_count().max(1) as f32;
+    let mut r = CPURenderer::new(comp);
+    for &(w, h) in &[(24u32, 24u32), (37, 29)] {
+      let mut px = vec![0u32; (w * h) as usize];
+      for &f in &[0.0f32, n * 0.5] {
+        let _ = r.render(f, &mut px, w, h, RenderOptions::default());
+        let _ = r.render(f, &mut px, w, h, RenderOptions { antialias: false, clear: false, ..RenderOptions::default() });
+      }
+      let mut a = vec![0u8; (w * h) as usize];
+      let _ = r.render_alpha8(n * 0.25, &mut a, w, h, RenderOptions::default());
+    }
+  }
+}

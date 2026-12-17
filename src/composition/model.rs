@@ -13,6 +13,20 @@ use alloc::vec::Vec;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct FloatList(pub Vec<f32>);
 
+impl FloatList {
+  pub(crate) fn lerp_into(&self, other: &Self, t: f32, out: &mut Self) {
+    out.0.clear();
+    if self.0.len() != other.0.len() {
+      out.0.extend_from_slice(&self.0);
+      return;
+    }
+    out.0.reserve(self.0.len());
+    for (&a, &b) in self.0.iter().zip(other.0.iter()) {
+      out.0.push(a + (b - a) * t);
+    }
+  }
+}
+
 impl Lerp for FloatList {
   fn clone_heap_bytes(&self) -> usize {
     self.0.len().saturating_mul(core::mem::size_of::<f32>())
@@ -153,6 +167,9 @@ pub(crate) struct Layer {
   pub time_remap: Option<Property<f32>>,
   /// `ao`: rotate the layer along its position path.
   pub auto_orient: bool,
+  /// Precomputed at parse time: true if `shapes` directly contains a Stroke,
+  /// GradientStroke, or RoundCorners (eliminates per-frame linear scan in `walk`).
+  pub has_anchor_consumer: bool,
 }
 
 /// Layer or group transform.
@@ -171,6 +188,10 @@ pub(crate) struct Transform {
   /// Skew amount in degrees and skew axis in degrees.
   pub skew: Property<f32>,
   pub skew_axis: Property<f32>,
+  /// Precomputed at parse time: true when all geometry tracks are static identity
+  /// and opacity is static 100%, letting hot shape/layer walks skip `transform_at`
+  /// and `Mat2x3::concat`.
+  pub is_static_identity: bool,
 }
 
 impl Transform {
@@ -200,7 +221,23 @@ impl Transform {
       opacity: Property::Static(100.0),
       skew: Property::Static(0.0),
       skew_axis: Property::Static(0.0),
+      is_static_identity: true,
     }
+  }
+
+  /// Recomputes `is_static_identity` after parsing all fields.
+  pub fn refresh_flags(&mut self) {
+    let pos_zero = match &self.position {
+      Position::Combined(Property::Static(p)) => p.x == 0.0 && p.y == 0.0,
+      Position::Split { x: Property::Static(x), y: Property::Static(y) } => *x == 0.0 && *y == 0.0,
+      _ => false,
+    };
+    self.is_static_identity = self.rotation_3d.is_none()
+      && pos_zero
+      && matches!(self.anchor, Property::Static(a) if a.x == 0.0 && a.y == 0.0)
+      && matches!(self.scale, Property::Static(s) if s.x == 100.0 && s.y == 100.0)
+      && matches!(self.rotation, Property::Static(r) if r == 0.0)
+      && matches!(self.opacity, Property::Static(o) if o == 100.0);
   }
 
   /// The X and Y rotations of a 3D layer, added when it has one of them.
@@ -451,6 +488,9 @@ pub(crate) struct Group {
   /// The group's `tr` item, applied to all children.
   pub transform: Transform,
   pub shapes: Vec<Shape>,
+  /// Precomputed at parse time: true if `shapes` directly contains a Stroke,
+  /// GradientStroke, or RoundCorners (eliminates per-frame linear scan in `walk`).
+  pub has_anchor_consumer: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -533,6 +573,33 @@ pub(crate) struct PathData {
   pub in_tangents: Vec<Vec2>,
   pub out_tangents: Vec<Vec2>,
   pub closed: bool,
+}
+
+impl PathData {
+  pub(crate) fn lerp_into(&self, other: &Self, t: f32, out: &mut Self) {
+    out.closed = self.closed;
+    if self.vertices.len() != other.vertices.len() {
+      out.vertices.clear();
+      out.vertices.extend_from_slice(&self.vertices);
+      out.in_tangents.clear();
+      out.in_tangents.extend_from_slice(&self.in_tangents);
+      out.out_tangents.clear();
+      out.out_tangents.extend_from_slice(&self.out_tangents);
+      return;
+    }
+    #[inline]
+    fn lerp_vecs(a: &[Vec2], b: &[Vec2], t: f32, dst: &mut Vec<Vec2>) {
+      let n = a.len().min(b.len());
+      dst.clear();
+      dst.reserve(n);
+      for (&p, &q) in a.iter().zip(b.iter()) {
+        dst.push(Vec2::lerp(p, q, t));
+      }
+    }
+    lerp_vecs(&self.vertices, &other.vertices, t, &mut out.vertices);
+    lerp_vecs(&self.in_tangents, &other.in_tangents, t, &mut out.in_tangents);
+    lerp_vecs(&self.out_tangents, &other.out_tangents, t, &mut out.out_tangents);
+  }
 }
 
 impl Lerp for PathData {

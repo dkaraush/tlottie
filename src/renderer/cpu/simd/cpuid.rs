@@ -35,23 +35,51 @@ const XCR0_ZMM: u64 = 0b1110_0110;
 /// Reads `XCR0`.
 ///
 /// # Safety
-/// Only callable once `OSXSAVE` is known to be set; `XGETBV` faults
-/// otherwise.
+/// The CPU must report `XSAVE` (CPUID.1:ECX bit 26, required by the
+/// `target_feature`) and the OS must have set `CR4.OSXSAVE` (CPUID.1:ECX
+/// bit 27); `XGETBV` raises #UD otherwise.
 #[inline]
 #[target_feature(enable = "xsave")]
 unsafe fn xcr0() -> u64 {
+  // SAFETY: forwarded from this fn's contract (XSAVE + OSXSAVE); `ECX = 0` selects XCR0,
+  // which every XSAVE-capable CPU implements.
   unsafe { _xgetbv(0) }
 }
 
-/// True when the CPU reports `OSXSAVE` and the OS preserves every register
-/// bank in `mask`.
+/// CPUID leaf 1 ECX bits for the features rustc implies from `avx2` /
+/// `avx512f`: SSE3 (0), SSSE3 (9), FMA (12), SSE4.1 (19), SSE4.2 (20),
+/// XSAVE (26), OSXSAVE (27), AVX (28), F16C (29).
+const L1_SSE3: u32 = 1 << 0;
+const L1_SSSE3: u32 = 1 << 9;
+const L1_FMA: u32 = 1 << 12;
+const L1_SSE41: u32 = 1 << 19;
+const L1_SSE42: u32 = 1 << 20;
+const L1_XSAVE: u32 = 1 << 26;
+const L1_OSXSAVE: u32 = 1 << 27;
+const L1_AVX: u32 = 1 << 28;
+const L1_F16C: u32 = 1 << 29;
+/// Everything `#[target_feature(enable = "avx2")]` implies besides `avx2`
+/// itself (see `use_avx2` in the parent module).
+const L1_AVX2_IMPLIED: u32 = L1_SSE3 | L1_SSSE3 | L1_SSE41 | L1_SSE42 | L1_AVX;
+/// Extra features `avx512f` implies.
+const L1_AVX512_IMPLIED: u32 = L1_FMA | L1_F16C;
+
+/// CPUID leaf 1 ECX (leaf 1 exists on every x86_64 part).
+fn leaf1_ecx() -> u32 {
+  __cpuid(1).ecx
+}
+
+/// True when the CPU reports `XSAVE` + `OSXSAVE` and the OS preserves every
+/// register bank in `mask`.
 fn os_preserves(mask: u64) -> bool {
-  // CPUID leaf 1 exists on every x86_64 part.
-  let leaf1 = __cpuid(1);
-  if leaf1.ecx & (1 << 27) == 0 {
+  let ecx = leaf1_ecx();
+  if ecx & (L1_XSAVE | L1_OSXSAVE) != (L1_XSAVE | L1_OSXSAVE) {
     return false;
   }
-  // SAFETY: OSXSAVE is set, which is exactly XGETBV's precondition.
+  // SAFETY: `xcr0` is `#[target_feature(enable = "xsave")]` + `XGETBV`; the
+  // CPU reports XSAVE (leaf 1 ECX bit 26, checked just above) and the OS has
+  // set CR4.OSXSAVE (bit 27, checked just above), which is exactly XGETBV's
+  // precondition and the `xsave` feature the function enables.
   let xcr0 = unsafe { xcr0() };
   xcr0 & mask == mask
 }
@@ -68,11 +96,11 @@ fn leaf7_ebx() -> Option<u32> {
 }
 
 fn detect_avx2() -> bool {
-  os_preserves(XCR0_YMM) && leaf7_ebx().is_some_and(|ebx| ebx & (1 << 5) != 0)
+  os_preserves(XCR0_YMM) && leaf1_ecx() & L1_AVX2_IMPLIED == L1_AVX2_IMPLIED && leaf7_ebx().is_some_and(|ebx| ebx & (1 << 5) != 0)
 }
 
 fn detect_avx512() -> bool {
-  if !os_preserves(XCR0_ZMM) {
+  if !os_preserves(XCR0_ZMM) || !detect_avx2() || leaf1_ecx() & L1_AVX512_IMPLIED != L1_AVX512_IMPLIED {
     return false;
   }
   // Every feature the AVX-512 kernels name in their `target_feature` list:
@@ -115,10 +143,20 @@ pub(super) fn avx512() -> bool {
 mod tests {
   #[test]
   fn matches_the_std_detector() {
-    assert_eq!(super::avx2(), std::is_x86_feature_detected!("avx2"), "avx2");
+    let avx2 = std::is_x86_feature_detected!("avx2")
+      && std::is_x86_feature_detected!("avx")
+      && std::is_x86_feature_detected!("sse4.2")
+      && std::is_x86_feature_detected!("sse4.1")
+      && std::is_x86_feature_detected!("ssse3")
+      && std::is_x86_feature_detected!("sse3");
+    assert_eq!(super::avx2(), avx2, "avx2");
+    assert_eq!(super::avx2(), crate::simd::use_avx2(), "avx2 vs use_avx2");
+    assert_eq!(super::avx512(), crate::simd::use_avx512(), "avx512 vs use_avx512");
     assert_eq!(
       super::avx512(),
-      std::is_x86_feature_detected!("avx2")
+      avx2
+        && std::is_x86_feature_detected!("fma")
+        && std::is_x86_feature_detected!("f16c")
         && std::is_x86_feature_detected!("avx512f")
         && std::is_x86_feature_detected!("avx512bw")
         && std::is_x86_feature_detected!("avx512dq")

@@ -30,7 +30,10 @@ use crate::{CPURenderer, Composition, Error, Limits, RenderOptions};
 // Keep renderer regressions independent of parser resource checks.
 const LIMITS_CHECK: bool = false;
 
+#[cfg(not(miri))]
 const FRAME_TIME_BUDGET: Duration = Duration::from_millis(1_500);
+#[cfg(miri)]
+const FRAME_TIME_BUDGET: Duration = Duration::from_secs(1_000_000);
 const MEM_BUDGET: usize = 32 << 20;
 
 thread_local! {
@@ -2714,14 +2717,17 @@ fn renderer_rejects_large_canvas_before_allocating_fallback() {
   let json = luma_matte_pairs_json(1, 64);
   let composition = Composition::parse(json.as_bytes(), &Limits::default()).unwrap();
   let mut renderer = CPURenderer::new(composition);
-  assert_eq!(
-    renderer.render(0.0, &mut [], 8192, 8192, RenderOptions::default()),
-    Err(Error::LimitExceeded(crate::Limit::RenderMemory))
-  );
-  assert_eq!(
-    renderer.render_alpha8(0.0, &mut [], 8192, 8192, RenderOptions::default()),
-    Err(Error::LimitExceeded(crate::Limit::RenderMemory))
-  );
+  // Either rejection is fine as long as it happens before any canvas-sized
+  // allocation: the output-size check runs first, then the memory budget.
+  let rejected = |r: crate::Result<()>| {
+    matches!(
+      r,
+      Err(Error::LimitExceeded(crate::Limit::RenderMemory)) | Err(Error::InvalidLottie { what: "pixel buffer too small" | "alpha buffer too small", .. })
+    )
+  };
+  assert!(rejected(renderer.render(0.0, &mut [], 8192, 8192, RenderOptions::default())));
+  let r = renderer.render_alpha8(0.0, &mut [], 8192, 8192, RenderOptions::default());
+  assert!(rejected(r.clone()), "{r:?}");
 }
 
 // Regression inputs from https://github.com/dkaraush/tlottie/pull/11.
@@ -3010,5 +3016,52 @@ fn renderer_recovers_after_non_finite_trim_length() {
       renderer.render_alpha8(2.0, &mut alpha, 64, 64, RenderOptions::default()).unwrap();
       assert_eq!(alpha, expected);
     }
+  }
+}
+
+fn nested_precomp_shape_storm_json(item: &str, shapes: usize, mid: usize, outer: usize) -> String {
+  let items = (0..shapes).map(|_| item).collect::<Vec<_>>().join(",");
+  let refs = |id: &str, n: usize| {
+    (0..n)
+      .map(|i| format!(r#"{{"ty":0,"refId":"{id}","ind":{},"ip":0,"op":60,"st":0,"ks":{{}}}}"#, i + 1))
+      .collect::<Vec<_>>()
+      .join(",")
+  };
+  format!(
+    r#"{{"v":"5.5.0","w":64,"h":64,"fr":60,"ip":0,"op":60,"layers":[{}],"assets":[{{"id":"a","layers":[{{"ty":4,"ind":1,"ip":0,"op":60,"st":0,"ks":{{}},"shapes":[{items}]}}]}},{{"id":"b","layers":[{}]}},{{"id":"c","layers":[{}]}}]}}"#,
+    refs("c", 1),
+    refs("a", mid),
+    refs("b", outer)
+  )
+}
+
+#[test]
+fn nested_precomp_group_storm_validation_stays_bounded() {
+  // 20480 empty groups in one asset, instanced 89 * 100 times through two
+  // precomp levels (8900 expanded layers, under max_precomp_expansion). Model
+  // validation used to re-inspect every instance: ~1.8e8 shape checks (tens
+  // of seconds) from a 421 KB file.
+  assert_lottie!(nested_precomp_shape_storm_json(r#"{"ty":"gr","it":[]}"#, 20_480, 89, 100), 64, 0, 1);
+}
+
+#[test]
+fn nested_precomp_animated_group_walk_stays_bounded() {
+  // Every expanded group carries an animated transform, so each frame walks
+  // and evaluates ~9e7 shapes unless the expanded shape count is capped.
+  let item = r#"{"ty":"gr","it":[{"ty":"tr","p":{"a":1,"k":[{"t":0,"s":[0,0]},{"t":60,"s":[10,10]}]}}]}"#;
+  assert_lottie!(nested_precomp_shape_storm_json(item, 10_235, 89, 100), 64, 0, 2);
+}
+
+#[test]
+fn whitespace_after_short_object_keys_parses() {
+  // Pretty-printed files put a space between `"k":` and the value. The
+  // one/two-byte key fast paths must skip it like the generic key path.
+  for json in [
+    r#"{"v": "5.5.0", "fr": 60, "ip": 0, "op": 1, "w": 8, "h": 8, "layers": []}"#,
+    "{\"v\":\"5.5.0\",\"fr\":\t60,\"ip\":\n0,\"op\":\r\n1,\"w\": 8,\"h\": 8,\"layers\": [],\"assets\": [{\"id\": \"x\",\"layers\": []}]}",
+    r#"{ "v" : "5.5.0" , "fr" : 60 , "ip" : 0 , "op" : 1 , "w" : 8 , "h" : 8 , "layers" : [ { "ty" : 4 , "ks" : { "p" : { "a" : 0 , "k" : [ 1 , 2 ] } } , "shapes" : [ ] } ] }"#,
+  ] {
+    let parsed = Composition::parse(json.as_bytes(), &Limits::default());
+    assert!(parsed.is_ok(), "{json}: {parsed:?}");
   }
 }

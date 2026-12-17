@@ -5,10 +5,22 @@ use crate::compat::FloatExt as _;
 
 /// 2D point / vector.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[repr(C)]
 pub(crate) struct Vec2 {
   pub x: f32,
   pub y: f32,
 }
+
+// Unsafe SIMD code (cells.rs, raster.rs, stroke.rs, simd/*) reinterprets
+// `*const Vec2` as `*const f32` pairs (`[x0, y0, x1, y1, ...]`). `repr(C)`
+// guarantees field order; these asserts pin size/alignment/offsets so a
+// layout change fails to compile instead of silently breaking those loads.
+const _: () = {
+  assert!(core::mem::size_of::<Vec2>() == 2 * core::mem::size_of::<f32>());
+  assert!(core::mem::align_of::<Vec2>() == core::mem::align_of::<f32>());
+  assert!(core::mem::offset_of!(Vec2, x) == 0);
+  assert!(core::mem::offset_of!(Vec2, y) == core::mem::size_of::<f32>());
+};
 
 impl Vec2 {
   pub const ZERO: Vec2 = Vec2 { x: 0.0, y: 0.0 };
@@ -84,6 +96,9 @@ impl Mat2x3 {
   }
 
   pub fn rotate(degrees: f32) -> Self {
+    if degrees == 0.0 {
+      return Mat2x3::IDENTITY;
+    }
     let rad = degrees.to_radians();
     let (sin, cos) = rad.sin_cos();
     Mat2x3 {
@@ -122,6 +137,7 @@ impl Mat2x3 {
   }
 
   /// True when the perspective row is `[ 0 0 1 ]`.
+  #[inline]
   pub fn is_affine(&self) -> bool {
     self.px == 0.0 && self.py == 0.0 && self.pw == 1.0
   }
@@ -143,6 +159,7 @@ impl Mat2x3 {
   }
 
   /// `self * rhs`: applies `rhs` first, then `self`.
+  #[inline]
   pub fn concat(self, rhs: Mat2x3) -> Mat2x3 {
     if !self.is_affine() || !rhs.is_affine() {
       return self.concat_projective(rhs);
@@ -158,6 +175,8 @@ impl Mat2x3 {
     }
   }
 
+  #[cold]
+  #[inline(never)]
   fn concat_projective(self, rhs: Mat2x3) -> Mat2x3 {
     Mat2x3 {
       a: self.a * rhs.a + self.c * rhs.b + self.tx * rhs.px,
@@ -198,6 +217,8 @@ impl Mat2x3 {
   }
 
   /// Adjugate over determinant, the scale rlottie's `VMatrix::inverted` uses.
+  #[cold]
+  #[inline(never)]
   fn inverse_projective(&self) -> Mat2x3 {
     let Mat2x3 { a, b, c, d, tx, ty, px, py, pw } = *self;
     let det = a * (d * pw - ty * py) - c * (b * pw - ty * px) + tx * (b * py - d * px);

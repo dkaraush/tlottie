@@ -76,6 +76,9 @@ TLottieInstance *tlottie_new_with_options(
 /* NULL is accepted. Other pointers must have come from tlottie_new. */
 void tlottie_drop(TLottieInstance *renderer);
 
+/* Frees scratch memory cached across instances (<= ~2 MiB). Thread-safe. */
+void tlottie_release_cached_memory(void);
+
 uint32_t tlottie_width(const TLottieInstance *renderer);
 uint32_t tlottie_height(const TLottieInstance *renderer);
 float tlottie_frame_rate(const TLottieInstance *renderer);

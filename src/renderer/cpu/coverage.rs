@@ -20,6 +20,54 @@ pub(crate) fn mode_s_wins(contours: &[Contour], canvas_px: usize) -> bool {
   crate::geometry::RasterMetrics::new(contours).sparse(canvas_px)
 }
 
+pub(crate) fn mode_s_wins_solid(contours: &[Contour], canvas_px: usize) -> bool {
+  crate::geometry::RasterMetrics::new(contours).sparse_for(canvas_px, true)
+}
+
+/// Writes `len` copies of `val` into `dst`, keeping 1–16 byte AA edge runs
+/// inline to avoid millions of libc `memset` PLT calls.
+///
+/// # Safety
+/// `dst` must be valid for writes of `len` bytes (it may point to uninitialized
+/// memory) and must not be aliased by a live reference. `len == 0` writes nothing.
+#[inline(always)]
+#[allow(unsafe_code)]
+unsafe fn fill_u8_inline(mut dst: *mut u8, mut len: usize, val: u8) {
+  if len <= 16 {
+    if len >= 8 {
+      let v8 = u64::from_ne_bytes([val; 8]);
+      // SAFETY: `8 <= len <= 16`, so `[0, 8)` and `[len - 8, len)` lie inside `dst..dst+len`.
+      unsafe {
+        (dst as *mut u64).write_unaligned(v8);
+        (dst.add(len - 8) as *mut u64).write_unaligned(v8);
+      }
+      return;
+    }
+    if len >= 4 {
+      let v4 = u32::from_ne_bytes([val; 4]);
+      // SAFETY: `4 <= len < 8`, so `[0, 4)` and `[len - 4, len)` lie inside `dst..dst+len`.
+      unsafe {
+        (dst as *mut u32).write_unaligned(v4);
+        (dst.add(len - 4) as *mut u32).write_unaligned(v4);
+      }
+      return;
+    }
+    while len > 0 {
+      // SAFETY: `len` bytes remain writable at `dst`, and `len > 0`.
+      unsafe {
+        dst.write(val);
+        dst = dst.add(1);
+      }
+      len -= 1;
+    }
+  } else {
+    // SAFETY: caller guarantees `dst..dst+len` is valid for writes.
+    unsafe {
+      core::ptr::write_bytes(dst, val, len);
+    }
+  }
+}
+
 /// Rebuilds a row-plane cache entry from a span list (exact: spans arrive
 /// y-ascending, x-ascending, gaps are zero coverage). Used when the span
 /// list is FRAGMENTED (fine AA content — many len-1..3 spans): row replay
@@ -47,20 +95,57 @@ pub(super) fn spans_to_cov_entry(spans: &[u64]) -> CovEntry {
       if yy != y {
         break;
       }
-      x_end = xx + ll;
+      x_end = x_end.max(xx + ll);
       j += 1;
     }
-    entry.rows.push((y as u32, x0 as u32, (x_end - x0) as u32));
+    let width = x_end.saturating_sub(x0);
+    entry.rows.push((y as u32, x0 as u32, width as u32));
     let base = data.len();
-    data.resize(base + (x_end - x0), 0);
-    for k in i..j {
-      if let Some(&s) = spans.get(k) {
+    data.reserve(width);
+    // Single forward pass: write zero gaps and span coverages directly without
+    // pre-zeroing covered pixels or calling libc `memset` on 1–3 byte AA spans.
+    // SAFETY: holds for ANY `spans` (no caller precondition):
+    // - `j <= spans.len()` (it only advances past `Some`), so `get_unchecked(k)`, `k in i..j`, is in bounds.
+    // - `x_end >= x0 + len0 >= x0`, so `width = x_end - x0`, and `reserve(width)` makes
+    //   `[base, base + width)` writable; `row_ptr = data.as_mut_ptr().add(base)`.
+    // - Invariant `x0 <= cur_x <= x_end`, and every fill range is `[a - x0, b - x0)` with
+    //   `x0 <= a <= b <= x_end` (both branches require `xx + ll <= x_end` and `xx >= cur_x` or
+    //   `xx >= x0`), so every write lies in `row_ptr[..width]`.
+    // - Bytes `[0, cur_x - x0)` are always written (gaps and spans extend it contiguously) and the
+    //   final fill covers `[cur_x - x0, width)`, so all `width` bytes are initialized before
+    //   `set_len(base + width)` (`<= capacity`).
+    // - Values: x0 < 2^20, len < 2^16, so no `usize` overflow even on 32-bit targets.
+    #[allow(unsafe_code)]
+    unsafe {
+      let row_ptr = data.as_mut_ptr().add(base);
+      let mut cur_x = x0;
+      for k in i..j {
+        let s = *spans.get_unchecked(k);
         let (_, xx, ll, cv) = unpack_span(s);
-        let lo = base + (xx - x0);
-        if let Some(seg) = data.get_mut(lo..lo + ll) {
-          seg.fill(cv);
+        if xx >= cur_x && xx + ll <= x_end {
+          let gap = xx - cur_x;
+          if gap > 0 {
+            fill_u8_inline(row_ptr.add(cur_x - x0), gap, 0);
+          }
+          if ll > 0 {
+            fill_u8_inline(row_ptr.add(xx - x0), ll, cv);
+          }
+          cur_x = xx + ll;
+        } else if xx >= x0 && xx + ll <= x_end {
+          if xx + ll > cur_x {
+            let tail = xx + ll - cur_x;
+            fill_u8_inline(row_ptr.add(cur_x - x0), tail, 0);
+            cur_x = xx + ll;
+          }
+          if ll > 0 {
+            fill_u8_inline(row_ptr.add(xx - x0), ll, cv);
+          }
         }
       }
+      if cur_x < x_end {
+        fill_u8_inline(row_ptr.add(cur_x - x0), x_end - cur_x, 0);
+      }
+      data.set_len(base + width);
     }
     i = j;
   }
@@ -138,45 +223,11 @@ pub(crate) struct CovEntry {
 /// geometries per loop and full keys would dwarf the coverage payload).
 /// Eviction: whole-cache clear on budget overflow — periodic animations
 /// refill within one loop, and the budget bounds per-instance memory.
-pub(super) type CoverageMap = crate::compat::HashMap<u128, CovEntry, core::hash::BuildHasherDefault<CoverageKeyHasher>>;
+pub(super) type CoverageMap = crate::compat::FastMap<u128, CovEntry>;
 
-/// Coverage keys are already two independently mixed 64-bit content hashes.
-/// Running SipHash over them at every lookup is redundant and shows up on
-/// small Android frames, so fold and avalanche the existing key directly.
-#[derive(Default)]
-pub(super) struct CoverageKeyHasher(u64);
+/// Number of `u64` words in [`CovCache`]'s L1-resident Bloom filter (1 KB = 8192 bits).
+const BLOOM_WORDS: usize = 128;
 
-impl core::hash::Hasher for CoverageKeyHasher {
-  #[inline]
-  fn finish(&self) -> u64 {
-    self.0
-  }
-
-  #[inline]
-  fn write(&mut self, bytes: &[u8]) {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in bytes {
-      hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-    }
-    self.0 = avalanche(hash);
-  }
-
-  #[inline]
-  fn write_u128(&mut self, key: u128) {
-    self.0 = avalanche(key as u64 ^ (key >> 64) as u64);
-  }
-}
-
-#[inline]
-fn avalanche(mut value: u64) -> u64 {
-  value ^= value >> 33;
-  value = value.wrapping_mul(0xff51_afd7_ed55_8ccd);
-  value ^= value >> 33;
-  value = value.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-  value ^ (value >> 33)
-}
-
-#[derive(Default)]
 pub(crate) struct CovCache {
   /// Canvas-scaled budget (see COV_CACHE_BUDGET docs); 0 = default.
   pub(super) budget: usize,
@@ -232,6 +283,41 @@ pub(crate) struct CovCache {
   pub(super) frozen: bool,
   pub(super) era_frames: u32,
   pub(super) era_hits: u32,
+  pub(super) instance_id: u32,
+  pub(super) eviction_epoch: u32,
+  /// 1 KB (8192-bit) 2-probe Bloom filter over all keys currently resident in
+  /// `young ∪ old`. Rejects ~90% of animated-shape cache misses in 2 L1D bit
+  /// tests before touching either `HashMap`. Cleared only on full era flush.
+  pub(super) bloom: [u64; BLOOM_WORDS],
+}
+
+impl Default for CovCache {
+  fn default() -> Self {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+    let mut instance_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    if instance_id == 0 {
+      instance_id = NEXT_ID.fetch_add(1, Ordering::Relaxed).max(1);
+    }
+    Self {
+      budget: 0,
+      shrink_entries: false,
+      pinned: false,
+      young: CoverageMap::default(),
+      old: CoverageMap::default(),
+      young_bytes: 0,
+      src_bytes: 0,
+      hits: 0,
+      inserts: 0,
+      rotations: 0,
+      frozen: false,
+      era_frames: 0,
+      era_hits: 0,
+      instance_id,
+      eviction_epoch: 1,
+      bloom: [0u64; BLOOM_WORDS],
+    }
+  }
 }
 
 /// Young-generation overflows before the resident set freezes (the first
@@ -279,10 +365,18 @@ impl Hasher128 {
     }
   }
 
-  #[inline]
+  #[inline(always)]
   pub(super) fn mix(&mut self, w: u32) {
     self.h1 = (self.h1 ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01b3);
     self.h2 = (self.h2 ^ u64::from(w.rotate_left(16))).wrapping_mul(0xff51_afd7_ed55_8ccd);
+  }
+
+  /// Mixes 64 bits (e.g. one `Vec2` pair of `f32` bits) in one multiply step,
+  /// halving the serial dependency chain of `fill_key` and `stroke_key`.
+  #[inline(always)]
+  pub(super) fn mix_u64(&mut self, w: u64) {
+    self.h1 = (self.h1 ^ w).wrapping_mul(0x0000_0100_0000_01b3);
+    self.h2 = (self.h2 ^ w.rotate_left(32)).wrapping_mul(0xff51_afd7_ed55_8ccd);
   }
 
   pub(super) fn finish(&self) -> u128 {
@@ -291,46 +385,107 @@ impl Hasher128 {
 }
 
 impl CovCache {
+  #[inline(always)]
+  fn bloom_bits(key: u128) -> (usize, u64, usize, u64) {
+    let lo = key as u64;
+    let hi = (key >> 64) as u64;
+    let h1 = (lo.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 51) as usize;
+    let h2 = ((hi ^ lo).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 51) as usize;
+    (h1 >> 6, 1u64 << (h1 & 63), h2 >> 6, 1u64 << (h2 & 63))
+  }
+
+  #[inline(always)]
+  fn bloom_insert(&mut self, key: u128) {
+    let (w1, m1, w2, m2) = Self::bloom_bits(key);
+    self.bloom[w1] |= m1;
+    self.bloom[w2] |= m2;
+  }
+
+  #[inline(always)]
+  fn bloom_may_contain(&self, key: u128) -> bool {
+    let (w1, m1, w2, m2) = Self::bloom_bits(key);
+    (self.bloom[w1] & m1) != 0 && (self.bloom[w2] & m2) != 0
+  }
+
   /// Looks a key up in either generation (in place — see the
   /// no-promotion note below).
+  #[inline]
   pub(crate) fn get(&mut self, key: u128) -> Option<&CovEntry> {
-    if self.young.contains_key(&key) {
-      self.hits = self.hits.saturating_add(1);
-      if self.frozen {
-        self.era_hits = self.era_hits.saturating_add(1);
-      }
-      return self.young.get(&key);
+    if !self.bloom_may_contain(key) {
+      return None;
     }
-    // Old-generation hits are returned IN PLACE — no promotion. Under
-    // the freeze policy no generation is ever dropped (the second
-    // overflow freezes instead of rotating; the only eviction is the
-    // era clear), so promotion bought nothing and cost a map
-    // remove+reinsert per hit plus re-inflated young_bytes: measured
-    // on Joker@64 with a 4MB budget, rotation landed at the loop
-    // seam and the entire next loop paid ~6.2k promotes and froze
-    // mid-loop with two full-capacity maps (wall 0.43ms and RSS both
-    // WORSE than at 2MB — the mid-budget anomaly in the freeze-era
-    // curve). In place, the curve is monotonic.
-    if let Some(e) = self.old.get(&key) {
-      self.hits = self.hits.saturating_add(1);
-      if self.frozen {
-        self.era_hits = self.era_hits.saturating_add(1);
+    if !self.young.is_empty() {
+      if let Some(e) = self.young.get(&key) {
+        self.hits = self.hits.saturating_add(1);
+        if self.frozen {
+          self.era_hits = self.era_hits.saturating_add(1);
+        }
+        return Some(e);
       }
-      return Some(e);
+    }
+    if !self.old.is_empty() {
+      if let Some(e) = self.old.get(&key) {
+        self.hits = self.hits.saturating_add(1);
+        if self.frozen {
+          self.era_hits = self.era_hits.saturating_add(1);
+        }
+        return Some(e);
+      }
     }
     None
   }
 
+  #[inline]
   pub(crate) fn contains(&self, key: u128) -> bool {
-    self.young.contains_key(&key) || self.old.contains_key(&key)
+    if !self.bloom_may_contain(key) {
+      return false;
+    }
+    (!self.young.is_empty() && self.young.contains_key(&key)) || (!self.old.is_empty() && self.old.contains_key(&key))
   }
 
+  /// Single-probe lookup returning a coverage entry (`Cov` or `Spans`) without
+  /// mutating hit counters, so callers can inspect/replay the entry directly
+  /// and call [`Self::record_hit`] without a second hash lookup.
+  #[inline]
+  pub(crate) fn peek_coverage(&self, key: u128) -> Option<&CovEntry> {
+    if !self.bloom_may_contain(key) {
+      return None;
+    }
+    let entry = if !self.young.is_empty() {
+      self.young.get(&key)
+    } else {
+      None
+    }
+    .or_else(|| if !self.old.is_empty() { self.old.get(&key) } else { None });
+    entry.filter(|e| matches!(e.data, PlaneData::Cov(_) | PlaneData::Spans(_)))
+  }
+
+  #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+  #[inline]
+  pub(crate) fn peek_src(&self, key: u128) -> Option<&CovEntry> {
+    if !self.bloom_may_contain(key) {
+      return None;
+    }
+    let entry = if !self.young.is_empty() {
+      self.young.get(&key)
+    } else {
+      None
+    }
+    .or_else(|| if !self.old.is_empty() { self.old.get(&key) } else { None });
+    entry.filter(|e| matches!(e.data, PlaneData::Src(_)))
+  }
+
+  #[inline]
+  pub(crate) fn record_hit(&mut self) {
+    self.hits = self.hits.saturating_add(1);
+    if self.frozen {
+      self.era_hits = self.era_hits.saturating_add(1);
+    }
+  }
+
+  #[inline]
   pub(crate) fn contains_coverage(&self, key: u128) -> bool {
-    self
-      .young
-      .get(&key)
-      .or_else(|| self.old.get(&key))
-      .is_some_and(|entry| matches!(entry.data, PlaneData::Cov(_) | PlaneData::Spans(_)))
+    self.peek_coverage(key).is_some()
   }
 
   pub(super) fn size_of(e: &CovEntry) -> usize {
@@ -417,8 +572,27 @@ impl CovCache {
       self.rotations += 1;
       if self.rotations >= FREEZE_ROTATIONS {
         // Young + old together hold ~budget of the most recent
-        // working set — freeze it in place instead of dropping a
-        // generation that is about to be reused.
+        // working set — merge into one table once and freeze so
+        // every frozen lookup performs strictly ONE hash probe instead
+        // of probing `young` then `old` (and frees the second table's slack).
+        let mut old = core::mem::take(&mut self.old);
+        if !old.is_empty() {
+          if self.young.len() <= old.len() {
+            let young = core::mem::take(&mut self.young);
+            old.reserve(young.len());
+            for (k, v) in young {
+              old.insert(k, v);
+            }
+            self.young = old;
+          } else {
+            self.young.reserve(old.len());
+            for (k, v) in old {
+              if !self.young.contains_key(&k) {
+                self.young.insert(k, v);
+              }
+            }
+          }
+        }
         self.frozen = true;
         self.era_frames = 0;
         self.era_hits = 0;
@@ -430,7 +604,7 @@ impl CovCache {
         // during first playback. Large canvases keep gradual growth: their
         // fewer, bigger entries did not repay the eager table allocation.
         if !self.shrink_entries {
-          self.young = CoverageMap::with_capacity_and_hasher(self.old.capacity(), core::hash::BuildHasherDefault::default());
+          self.young = CoverageMap::with_capacity_and_hasher(self.old.capacity(), self.old.hasher().clone());
         }
         self.young_bytes = 0;
         self.src_bytes = 0;
@@ -443,6 +617,11 @@ impl CovCache {
   #[inline]
   pub(crate) fn capture_enabled(&self) -> bool {
     !self.frozen
+  }
+
+  #[inline]
+  pub(crate) fn retention_token(&self, alpha_only: bool) -> u64 {
+    (u64::from(self.instance_id) << 32) | (u64::from(self.eviction_epoch) << 1) | u64::from(alpha_only)
   }
 
   /// Per-frame tick: while frozen, count frames toward the era check —
@@ -460,6 +639,8 @@ impl CovCache {
         } else {
           self.young.clear();
           self.old.clear();
+          self.bloom.fill(0);
+          self.eviction_epoch = self.eviction_epoch.wrapping_add(1).max(1);
           self.young_bytes = 0;
           self.src_bytes = 0;
           self.frozen = false;
@@ -471,57 +652,37 @@ impl CovCache {
     }
   }
 
-  pub(crate) fn insert(&mut self, key: u128, mut entry: CovEntry) {
+  pub(crate) fn insert(&mut self, key: u128, entry: CovEntry) {
+    let sz = Self::size_of(&entry);
+    self.insert_sized(key, entry, sz);
+  }
+
+  /// Inserts `entry` using a caller-supplied `accounted_sz` (e.g. simulated
+  /// grown size when `entry` was pre-allocated at exact final length to avoid
+  /// growth + `shrink_to_fit` reallocations while keeping budget accounting and
+  /// freeze timing identical).
+  pub(crate) fn insert_sized(&mut self, key: u128, mut entry: CovEntry, sz: usize) {
     if self.frozen {
       return;
     }
-    // Entries are built by incremental push/extend, so their Vecs carry
-    // growth slack (up to ~2x len). They are immutable after insert
-    // (replay only reads) and under the freeze policy may live for the
-    // whole animation — so the slack is pure dead RSS for the animation
-    // lifetime. Trim it to the exact footprint once, here.
-    //
-    // Budget accounting: size_of() deliberately counts CAPACITY as a
-    // proxy for real RSS. We measure it on the GROWN entry (before the
-    // shrink) and keep counting capacity — i.e. the admission check and
-    // young_bytes see exactly the same numbers HEAD saw. This is a
-    // deliberate COMPENSATION, not an oversight: if we instead accounted
-    // the shrunk (len-sized) entry, the same byte budget would admit
-    // ~2x more entries, growing the frozen resident set and its HashMap
-    // overhead — measured to push peak RSS UP 3-6% on the frozen
-    // 320/720 cases (Joker@320 +5.6%), the opposite of the goal, and to
-    // shift the freeze snapshot unpredictably (TableFontEmoji@320 lost
-    // hits). Accounting the grown size keeps freeze timing, resident
-    // entry count and admission bit-identical to HEAD, so the change is
-    // pure RSS reduction (slack removed) with zero behavioural drift.
-    //
-    // Fleet gate: shrink is OFF for the ≤160² class. The realloc
-    // scatters entries across allocator size bins and replay pays the
-    // locality loss where entries are tiny and hit rates extreme —
-    // referee 6-rep medians: UtyaDuck@64 +5.4% wall (distributions
-    // non-overlapping), WallyOwl +6.1%, FestiveFont +3.8% against RSS
-    // −4..−9%. At 320/720 wall is flat-to-better (TableFontEmoji@320
-    // −7%) with RSS −1..−5%, so the trade only pays above fleet scale.
-    let sz = Self::size_of(&entry);
     if matches!(entry.data, PlaneData::Src(_)) {
-      // Gradient source planes live in a dedicated pool (see `src_bytes`);
-      // they never count toward the coverage budget, and they age out through
-      // the same young/old rotation (triggered by their own pressure) instead
-      // of pooling until an overflow flush — a hard flush made big-720 packs
-      // re-capture every frame (deadline: GlowingFont@720 regressed to
-      // -0.08% from -21% under the blanket raise).
       if sz > SRC_ENTRY_MAX {
         return;
       }
       if self.shrink_entries {
-        entry.rows.shrink_to_fit();
+        if entry.rows.capacity() > entry.rows.len() {
+          entry.rows.shrink_to_fit();
+        }
         if let PlaneData::Src(v) = &mut entry.data {
-          v.shrink_to_fit();
+          if v.capacity() > v.len() {
+            v.shrink_to_fit();
+          }
         }
       }
       self.inserts = self.inserts.saturating_add(1);
       self.src_bytes += sz;
       self.rotate_if_needed();
+      self.bloom_insert(key);
       self.young.insert(key, entry);
       return;
     }
@@ -529,16 +690,20 @@ impl CovCache {
       return;
     }
     if self.shrink_entries {
-      entry.rows.shrink_to_fit();
+      if entry.rows.capacity() > entry.rows.len() {
+        entry.rows.shrink_to_fit();
+      }
       match &mut entry.data {
-        PlaneData::Cov(v) => v.shrink_to_fit(),
-        PlaneData::Spans(v) => v.shrink_to_fit(),
-        PlaneData::Src(v) => v.shrink_to_fit(),
+        PlaneData::Cov(v) if v.capacity() > v.len() => v.shrink_to_fit(),
+        PlaneData::Spans(v) if v.capacity() > v.len() => v.shrink_to_fit(),
+        PlaneData::Src(v) if v.capacity() > v.len() => v.shrink_to_fit(),
+        _ => {}
       }
     }
     self.inserts = self.inserts.saturating_add(1);
     self.young_bytes += sz;
     self.rotate_if_needed();
+    self.bloom_insert(key);
     self.young.insert(key, entry);
   }
 }
