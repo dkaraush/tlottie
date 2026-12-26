@@ -334,11 +334,10 @@ impl CPURenderer {
         self.state.put_raster(raster);
       }
       if let Some(rows) = active_rows {
-        modulate_single_mask_rows(self.active(), &mut coverage, width, &rows, mode, inverted, opacity);
+        modulate_single_mask_rows(self.active(), &coverage, width, &rows, mode, inverted, opacity);
         self.surface_rows.push(rows);
       } else {
-        prepare_single_mask(&mut coverage, mode, inverted, opacity);
-        modulate(self.active(), &coverage);
+        crate::simd::modulate_coverage(self.active(), &coverage, mode, inverted, opacity);
       }
       self.state.put_u8(coverage);
       return;
@@ -407,6 +406,7 @@ fn clear_mask_rows(mask: &mut [u8], width: usize, rows: &[RowBounds]) {
   }
 }
 
+#[cfg(test)]
 fn prepare_single_mask(mask: &mut [u8], mode: u8, inverted: bool, opacity: u8) {
   for sample in mask {
     *sample = single_mask_factor(*sample, mode, inverted, opacity);
@@ -494,7 +494,7 @@ fn modulate_uniform_range(pixels: &mut [u32], width: usize, y: usize, x0: usize,
   crate::simd::modulate_uniform(span, factor);
 }
 
-fn modulate_single_mask_rows(pixels: &mut [u32], mask: &mut [u8], width: usize, rows: &[RowBounds], mode: u8, inverted: bool, opacity: u8) {
+fn modulate_single_mask_rows(pixels: &mut [u32], mask: &[u8], width: usize, rows: &[RowBounds], mode: u8, inverted: bool, opacity: u8) {
   if width == 0 {
     return;
   }
@@ -510,11 +510,8 @@ fn modulate_single_mask_rows(pixels: &mut [u32], mask: &mut [u8], width: usize, 
     }
     let start = y * width + x0;
     let end = y * width + x1;
-    if let Some(mask_row) = mask.get_mut(start..end) {
-      prepare_single_mask(mask_row, mode, inverted, opacity);
-    }
     if let (Some(pixel_row), Some(mask_row)) = (pixels.get_mut(start..end), mask.get(start..end)) {
-      modulate(pixel_row, mask_row);
+      crate::simd::modulate_coverage(pixel_row, mask_row, mode, inverted, opacity);
     }
   }
 }

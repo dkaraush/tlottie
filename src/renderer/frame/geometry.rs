@@ -8,7 +8,6 @@
 use crate::compat::FloatExt as _;
 use crate::math::{Mat2x3, Vec2};
 use crate::model::PathData;
-use alloc::vec;
 use alloc::vec::Vec;
 
 /// One closed (or open) contour as a device-space polyline.
@@ -671,7 +670,7 @@ mod round_corners_tests;
 #[cfg(test)]
 pub(crate) fn dash_polyline(points: &[Vec2], anchors: &[bool], closed: bool, pattern: &[f32], offset: f32) -> Vec<(Vec<Vec2>, Vec<bool>)> {
   let mut d = VDasher::new(points, anchors, closed, pattern, offset);
-  d.run();
+  d.run(&mut Vec::new());
   d.out
 }
 
@@ -685,13 +684,39 @@ pub(crate) fn dash_polyline_bounded<'a>(
   offset: f32,
   budget: &'a crate::renderer::frame::budget::Budget,
 ) -> crate::Result<Vec<(Vec<Vec2>, Vec<bool>)>> {
+  let mut out = Vec::new();
+  let mut pool = Vec::new();
+  dash_polyline_into(points, anchors, closed, pattern, offset, budget, &mut out, &mut pool)?;
+  Ok(out)
+}
+
+/// Same as [`dash_polyline_bounded`], but writes into caller-owned buffers:
+/// `out` (cleared first; its Vec shell is reused) receives the pieces, and
+/// cleared pieces taken from `pool` have their point/anchor allocations
+/// reused. The caller returns consumed pieces to `pool` to avoid two
+/// allocations per dash piece per frame.
+#[cfg(feature = "cpu")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dash_polyline_into<'a>(
+  points: &'a [Vec2],
+  anchors: &'a [bool],
+  closed: bool,
+  pattern: &[f32],
+  offset: f32,
+  budget: &'a crate::renderer::frame::budget::Budget,
+  out: &mut Vec<(Vec<Vec2>, Vec<bool>)>,
+  pool: &mut Vec<(Vec<Vec2>, Vec<bool>)>,
+) -> crate::Result<()> {
   budget.points(points.len())?;
   let mut d = VDasher::new(points, anchors, closed, pattern, offset);
   d.budget = Some(budget);
-  d.run();
+  d.out = core::mem::take(out);
+  d.out.clear();
+  d.run(pool);
+  *out = core::mem::take(&mut d.out);
   match d.error {
     Some(error) => Err(error),
-    None => Ok(d.out),
+    None => Ok(()),
   }
 }
 
@@ -840,7 +865,7 @@ impl<'a> VDasher<'a> {
   /// rlottie VDasher::addLine/addCubic — appends `span` (points from the
   /// piece start to the split end, inclusive) to the active piece when not
   /// discarding.
-  fn add_span(&mut self, span: &[(Vec2, bool)]) {
+  fn add_span(&mut self, span: &[(Vec2, bool)], pool: &mut Vec<(Vec<Vec2>, Vec<bool>)>) {
     if self.discard || span.is_empty() {
       return;
     }
@@ -854,7 +879,11 @@ impl<'a> VDasher<'a> {
       }
     }
     if self.start_new_segment {
-      let mut piece = (Vec::new(), Vec::new());
+      let mut piece = pool.pop().unwrap_or_default();
+      piece.0.clear();
+      piece.1.clear();
+      piece.0.reserve(span.len());
+      piece.1.reserve(span.len());
       for &(p, a) in span {
         piece.0.push(p);
         piece.1.push(a);
@@ -863,6 +892,9 @@ impl<'a> VDasher<'a> {
       self.start_new_segment = false;
     } else if let Some(piece) = self.out.last_mut() {
       // shared junction vertex already present — skip span[0]
+      let extra = span.len().saturating_sub(1);
+      piece.0.reserve(extra);
+      piece.1.reserve(extra);
       for &(p, a) in span.iter().skip(1) {
         piece.0.push(p);
         piece.1.push(a);
@@ -870,67 +902,39 @@ impl<'a> VDasher<'a> {
     }
   }
 
-  /// Process one element: a sub-polyline `verts` (with anchor flags) whose
-  /// endpoints are authored anchors; interior points are flattening
-  /// vertices. Mirrors rlottie VDasher::cubicTo/lineTo on that element,
-  /// measuring length with the VLine metric.
-  fn process_element(&mut self, verts: &[(Vec2, bool)]) {
-    let m = verts.len();
+  /// Process one element: the sub-polyline `points[a..=b]` (with anchor
+  /// flags) whose endpoints are authored anchors; interior points are
+  /// flattening vertices. Mirrors rlottie VDasher::cubicTo/lineTo on that
+  /// element, measuring length with the VLine metric. `cum` and `span` are
+  /// caller-owned scratch buffers reused across elements and spans, so the
+  /// dasher allocates nothing per split.
+  fn process_element(&mut self, a: usize, b: usize, cum: &mut Vec<f32>, span: &mut Vec<(Vec2, bool)>, pool: &mut Vec<(Vec<Vec2>, Vec<bool>)>) {
+    let m = b - a + 1;
     if m < 2 {
       return;
     }
     // cumulative arclength at each vertex
-    let mut cum = vec![0.0f32; m];
+    cum.clear();
+    cum.resize(m, 0.0);
+    let mut prev = 0.0f32;
     for i in 1..m {
-      let a = verts.get(i - 1).map(|v| v.0).unwrap_or(Vec2::new(0.0, 0.0));
-      let b = verts.get(i).map(|v| v.0).unwrap_or(a);
-      let prev = cum.get(i - 1).copied().unwrap_or(0.0);
+      let pa = self.points.get(a + i - 1).copied().unwrap_or(Vec2::new(0.0, 0.0));
+      let pb = self.points.get(a + i).copied().unwrap_or(pa);
+      prev += seg_len_rlottie(pb.x - pa.x, pb.y - pa.y);
       if let Some(slot) = cum.get_mut(i) {
-        *slot = prev + seg_len_rlottie(b.x - a.x, b.y - a.y);
+        *slot = prev;
       }
     }
-    let elem_len = cum.last().copied().unwrap_or(0.0);
-    let first = verts.first().copied().unwrap_or((Vec2::new(0.0, 0.0), true));
-    let last = verts.last().copied().unwrap_or(first);
-    let interp = |s: f32| -> (Vec2, bool) {
-      if s <= 0.0 {
-        return first;
-      }
-      if s >= elem_len {
-        return last;
-      }
-      let mut j = 1;
-      while j + 1 < m && cum.get(j).copied().unwrap_or(f32::MAX) < s {
-        j += 1;
-      }
-      let (a, _) = verts.get(j - 1).copied().unwrap_or(first);
-      let (b, _) = verts.get(j).copied().unwrap_or(last);
-      let c1 = cum.get(j - 1).copied().unwrap_or(0.0);
-      let c2 = cum.get(j).copied().unwrap_or(elem_len);
-      let seg = (c2 - c1).max(1e-9);
-      let t = (s - c1) / seg;
-      (Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t), false)
-    };
-    // collect vertices from local arclength s0..s1 inclusive, preserving
-    // interior vertices strictly between.
-    let collect = |s0: f32, s1: f32| -> Vec<(Vec2, bool)> {
-      let mut span = Vec::new();
-      span.push(interp(s0));
-      for (i, v) in verts.iter().enumerate() {
-        let c = cum.get(i).copied().unwrap_or(0.0);
-        if c > s0 + 1e-6 && c < s1 - 1e-6 {
-          span.push(*v);
-        }
-      }
-      span.push(interp(s1));
-      span
-    };
+    let elem_len = prev;
+    let first = (self.points.get(a).copied().unwrap_or(Vec2::new(0.0, 0.0)), self.anchor_of(a));
+    let last = (self.points.get(b).copied().unwrap_or(first.0), self.anchor_of(b));
 
     let mut local = 0.0f32;
     let mut remaining = elem_len;
     if remaining <= self.current_length {
       self.current_length -= remaining;
-      self.add_span(&collect(0.0, elem_len));
+      self.collect(a, m, cum, elem_len, first, last, 0.0, elem_len, span);
+      self.add_span(span, pool);
     } else {
       // A complete pattern cycle consumes cycle_length. Allow an initial
       // partial cycle and a factor of two for f32 subtraction rounding. The
@@ -952,7 +956,8 @@ impl<'a> VDasher<'a> {
         }
         remaining -= self.current_length;
         let target = local + self.current_length;
-        self.add_span(&collect(local, target));
+        self.collect(a, m, cum, elem_len, first, last, local, target, span);
+        self.add_span(span, pool);
         self.update_active_segment();
         local = target;
       }
@@ -960,7 +965,8 @@ impl<'a> VDasher<'a> {
       // (vdasher.cpp `if (length > 1.0f)`).
       if remaining > 1.0 {
         self.current_length -= remaining;
-        self.add_span(&collect(local, elem_len));
+        self.collect(a, m, cum, elem_len, first, last, local, elem_len, span);
+        self.add_span(span, pool);
       }
     }
     // ... and snaps a sub-pixel dash remainder to the next phase
@@ -970,7 +976,46 @@ impl<'a> VDasher<'a> {
     }
   }
 
-  fn run(&mut self) {
+  /// Point at arclength `s` along the current element, interpolating
+  /// linearly between the two bracketing flattening vertices.
+  #[allow(clippy::too_many_arguments)]
+  fn interp(&self, a: usize, m: usize, cum: &[f32], elem_len: f32, first: (Vec2, bool), last: (Vec2, bool), s: f32) -> (Vec2, bool) {
+    if s <= 0.0 {
+      return first;
+    }
+    if s >= elem_len {
+      return last;
+    }
+    let mut j = 1;
+    while j + 1 < m && cum.get(j).copied().unwrap_or(f32::MAX) < s {
+      j += 1;
+    }
+    let pa = self.points.get(a + j - 1).copied().unwrap_or(first.0);
+    let pb = self.points.get(a + j).copied().unwrap_or(last.0);
+    let c1 = cum.get(j - 1).copied().unwrap_or(0.0);
+    let c2 = cum.get(j).copied().unwrap_or(elem_len);
+    let seg = (c2 - c1).max(1e-9);
+    let t = (s - c1) / seg;
+    (Vec2::new(pa.x + (pb.x - pa.x) * t, pa.y + (pb.y - pa.y) * t), false)
+  }
+
+  /// Collects vertices from local arclength `s0..s1` inclusive, preserving
+  /// interior vertices strictly between, into the reused `out` buffer.
+  #[allow(clippy::too_many_arguments)]
+  fn collect(&self, a: usize, m: usize, cum: &[f32], elem_len: f32, first: (Vec2, bool), last: (Vec2, bool), s0: f32, s1: f32, out: &mut Vec<(Vec2, bool)>) {
+    out.clear();
+    out.push(self.interp(a, m, cum, elem_len, first, last, s0));
+    for i in 0..m {
+      let c = cum.get(i).copied().unwrap_or(0.0);
+      if c > s0 + 1e-6 && c < s1 - 1e-6 {
+        let p = self.points.get(a + i).copied().unwrap_or(first.0);
+        out.push((p, self.anchor_of(a + i)));
+      }
+    }
+    out.push(self.interp(a, m, cum, elem_len, first, last, s1));
+  }
+
+  fn run(&mut self, pool: &mut Vec<(Vec<Vec2>, Vec<bool>)>) {
     let n = self.points.len();
     if self.pairs.is_empty() || n < 2 {
       return;
@@ -992,7 +1037,11 @@ impl<'a> VDasher<'a> {
           return;
         }
       }
-      let mut piece = (Vec::new(), Vec::new());
+      let mut piece = pool.pop().unwrap_or_default();
+      piece.0.clear();
+      piece.1.clear();
+      piece.0.reserve(self.points.len());
+      piece.1.reserve(self.points.len());
       for (i, p) in self.points.iter().enumerate() {
         piece.0.push(*p);
         piece.1.push(self.anchor_of(i));
@@ -1001,32 +1050,26 @@ impl<'a> VDasher<'a> {
       return;
     }
 
-    // Element boundaries: authored-anchor indices. Empty anchors ⇒ every
-    // point authored ⇒ each segment is its own element (rlottie lineTo
-    // per segment).
-    let mut bounds: Vec<usize> = Vec::new();
-    bounds.push(0);
-    for i in 1..n {
-      if self.anchor_of(i) {
-        bounds.push(i);
-      }
-    }
-    if bounds.last().copied() != Some(n - 1) {
-      bounds.push(n - 1);
-    }
-
     self.move_to();
 
-    for w in bounds.windows(2) {
+    // Element boundaries: authored-anchor indices. Empty anchors ⇒ every
+    // point authored ⇒ each segment is its own element (rlottie lineTo
+    // per segment). Walked directly instead of materializing a bounds vec.
+    let mut cum: Vec<f32> = Vec::new();
+    let mut span: Vec<(Vec2, bool)> = Vec::new();
+    let mut a = 0usize;
+    for i in 1..n {
       #[cfg(feature = "cpu")]
       if self.error.is_some() {
         return;
       }
-      let (Some(&a), Some(&b)) = (w.first(), w.get(1)) else {
-        continue;
-      };
-      let verts: Vec<(Vec2, bool)> = (a..=b).filter_map(|i| self.points.get(i).map(|p| (*p, self.anchor_of(i)))).collect();
-      self.process_element(&verts);
+      if self.anchor_of(i) {
+        self.process_element(a, i, &mut cum, &mut span, pool);
+        a = i;
+      }
+    }
+    if a != n - 1 {
+      self.process_element(a, n - 1, &mut cum, &mut span, pool);
     }
     // NOTE: closed contours would append a wrap element back to
     // points[0]; flatten_path already emits the closing vertex for

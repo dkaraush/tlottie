@@ -1714,6 +1714,57 @@ fn modulate_uniform_scalar(dst: &mut [u32], factor: u8) {
   }
 }
 
+/// Single-mask factor applied straight from coverage bytes: computes
+/// `single_mask_factor(cov, mode, inverted, opacity)` per pixel and modulates
+/// `dst` by it, fusing the former `prepare_single_mask` pass (a scalar loop
+/// that rewrote the whole coverage plane) with the modulate pass.
+///
+/// `mode` is the Lottie mask mode byte: `b's'` inverts the contribution, any
+/// other effective mode (`a`, `i`, `f`) uses it directly — matching the
+/// scalar `single_mask_factor`.
+pub(crate) fn modulate_coverage(dst: &mut [u32], cov: &[u8], mode: u8, inverted: bool, opacity: u8) {
+  let n = dst.len().min(cov.len());
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  if n >= SIMD_MIN_SPAN && use_avx2() {
+    let full = n - n % 8;
+    let (head, tail) = dst[..n].split_at_mut(full);
+    // SAFETY: `use_avx2` gates on `is_x86_feature_detected!("avx2")`.
+    #[allow(unsafe_code)]
+    unsafe {
+      avx2::modulate_coverage_avx2(head, &cov[..full], mode, inverted, opacity)
+    };
+    modulate_coverage_scalar(tail, &cov[full..n], mode, inverted, opacity);
+    return;
+  }
+  modulate_coverage_scalar(&mut dst[..n], &cov[..n], mode, inverted, opacity);
+}
+
+fn modulate_coverage_scalar(dst: &mut [u32], cov: &[u8], mode: u8, inverted: bool, opacity: u8) {
+  let subtract = mode == b's';
+  let op = u32::from(opacity);
+  for (px, &sample) in dst.iter_mut().zip(cov.iter()) {
+    let mut contribution = u32::from(sample);
+    if inverted {
+      contribution = 255 - contribution;
+    }
+    contribution = modulate_div255(contribution * op);
+    let factor = if subtract { 255 - contribution } else { contribution };
+    if factor == 255 {
+      continue;
+    }
+    if factor == 0 {
+      *px = 0;
+      continue;
+    }
+    let p = *px;
+    let a = modulate_div255(((p >> 24) & 0xff) * factor);
+    let r = modulate_div255(((p >> 16) & 0xff) * factor);
+    let g = modulate_div255(((p >> 8) & 0xff) * factor);
+    let b = modulate_div255((p & 0xff) * factor);
+    *px = (a << 24) | (r << 16) | (g << 8) | b;
+  }
+}
+
 /// Exact `(x + 127) / 255` for x <= 65025 — the same rounding the u16 SIMD
 /// lanes compute, so the scalar oracle and the kernels agree bit for bit.
 #[inline]

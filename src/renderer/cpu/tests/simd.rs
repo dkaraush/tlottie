@@ -550,3 +550,45 @@ fn modulate_uniform_matches_scalar() {
     }
   }
 }
+
+#[test]
+fn modulate_coverage_matches_factor_then_modulate() {
+  // Reference: single_mask_factor (backend) followed by the scalar modulate.
+  let factor = |sample: u8, mode: u8, inverted: bool, opacity: u8| -> u8 {
+    let mut contribution = u32::from(sample);
+    if inverted {
+      contribution = 255 - contribution;
+    }
+    contribution = (contribution * u32::from(opacity) + 127) / 255;
+    if mode == b's' {
+      (255 - contribution) as u8
+    } else {
+      contribution as u8
+    }
+  };
+  let mut rng = Rng(0x1357_9bdf_2468_ace0);
+  for mode in [b'a', b's', b'i', b'f'] {
+    for inverted in [false, true] {
+      for opacity in [0u8, 1, 63, 128, 254, 255] {
+        for len in [1usize, 7, 8, 15, 16, 17, 64] {
+          for _ in 0..12 {
+            let cov: Vec<u8> = (0..len)
+              .map(|_| match rng.next() % 4 {
+                0 => 0,
+                1 => 255,
+                _ => rng.next() as u8,
+              })
+              .collect();
+            let base: Vec<u32> = (0..len).map(|_| premult(rng.next() as u32)).collect();
+            let mut a = base.clone();
+            modulate_coverage(&mut a, &cov, mode, inverted, opacity);
+            let mask: Vec<u8> = cov.iter().map(|&s| factor(s, mode, inverted, opacity)).collect();
+            let mut b = base.clone();
+            modulate_scalar(&mut b, &mask);
+            assert_eq!(a, b, "len={len} mode={} inv={inverted} op={opacity}", mode as char);
+          }
+        }
+      }
+    }
+  }
+}

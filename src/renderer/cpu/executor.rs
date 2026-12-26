@@ -66,6 +66,14 @@ pub(crate) struct RenderScratch {
   contour_pool: Vec<Contour>,
   /// Reused normalized stroke segments; stroke calls execute serially.
   stroke_segments: Vec<StrokeSegment>,
+  /// Recycled anchor flags for `stroke_polyline` (one allocation per dash
+  /// piece per frame otherwise).
+  stroke_anchors: Vec<bool>,
+  /// Recycled dash pieces: `dash_pieces` is the per-contour output list
+  /// (its Vec shell is reused), `dash_piece_pool` holds cleared point and
+  /// anchor vectors returned after stroking.
+  dash_pieces: Vec<(Vec<Vec2>, Vec<bool>)>,
+  dash_piece_pool: Vec<(Vec<Vec2>, Vec<bool>)>,
   /// Memoized per-layer staticness (keyed by the Layer's stable address
   /// inside the Arc'd Composition).
   #[cfg(test)]

@@ -21,7 +21,7 @@
 
 use core::arch::x86_64::{
   __m256, __m256i, _mm_cmpeq_epi8, _mm_cvtsi64_si128, _mm_movemask_epi8, _mm_set1_epi8, _mm_setzero_si128, _mm256_add_epi16,
-  _mm256_add_epi32, _mm256_blend_epi32, _mm256_cvtepi32_ps, _mm256_div_ps, _mm256_max_epi32, _mm256_mul_epu32, _mm256_mullo_epi32, _mm256_packus_epi32, _mm256_setr_epi8, _mm256_shuffle_epi8, _mm256_slli_epi64, _mm256_srli_epi32, _mm256_srli_epi64, _mm256_sub_epi32, _mm256_add_ps, _mm256_and_ps, _mm256_and_si256, _mm256_andnot_ps, _mm256_andnot_si256, _mm256_castps_si256, _mm256_castsi128_si256, _mm256_castsi256_ps,
+  _mm_packus_epi16, _mm256_add_epi32, _mm256_blend_epi32, _mm256_broadcastsi128_si256, _mm256_cvtepi32_ps, _mm256_div_ps, _mm256_max_epi32, _mm256_mul_epu32, _mm256_mullo_epi32, _mm256_packus_epi32, _mm256_setr_epi8, _mm256_shuffle_epi8, _mm256_slli_epi64, _mm256_srli_epi32, _mm256_srli_epi64, _mm256_sub_epi32, _mm256_add_ps, _mm256_and_ps, _mm256_and_si256, _mm256_andnot_ps, _mm256_andnot_si256, _mm256_castps_si256, _mm256_castsi128_si256, _mm256_castsi256_ps,
   _mm256_castsi256_si128, _mm256_cmp_ps, _mm256_cmpeq_epi16, _mm256_cmpeq_epi32, _mm256_cmpgt_epi32, _mm256_cvtepu8_epi16, _mm256_cvttps_epi32, _mm256_extracti128_si256, _mm256_inserti128_si256,
   _mm256_loadu_si256, _mm256_mask_i32gather_epi32, _mm256_max_epi16, _mm256_max_ps, _mm256_min_epi16, _mm256_min_epi32, _mm256_min_ps, _mm256_movemask_epi8, _mm256_mul_ps, _mm256_mullo_epi16, _mm256_or_ps,
   _mm256_or_si256, _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setr_epi16, _mm256_setr_ps, _mm256_setzero_ps, _mm256_setzero_si256,
@@ -653,6 +653,41 @@ pub(super) fn modulate_uniform_avx2(dst: &mut [u32], factor: u8) {
     let d = load(dpx.as_ptr().cast());
     let l = div255_round(_mm256_mullo_epi16(lo(d), f));
     let h = div255_round(_mm256_mullo_epi16(hi(d), f));
+    store(dpx.as_mut_ptr().cast(), pack(l, h));
+  }
+}
+
+/// Fused single-mask factor + modulation, 8 pixels per iteration (see
+/// [`super::modulate_coverage`]). Coverage bytes are widened to u16 lanes,
+/// scaled by opacity with rounded `/255` (inverted / subtract modes flip
+/// before / after), packed back to bytes, replicated across each pixel's
+/// four channel lanes with one `vpshufb`, and applied exactly like
+/// `modulate_avx2`.
+#[target_feature(enable = "avx2")]
+pub(super) fn modulate_coverage_avx2(dst: &mut [u32], cov: &[u8], mode: u8, inverted: bool, opacity: u8) {
+  let full = _mm256_set1_epi16(255);
+  let op = _mm256_set1_epi16(i16::from(opacity));
+  let subtract = mode == b's';
+  let rep_shuf = _mm256_setr_epi8(
+    0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
+  );
+  for (dpx, cpx) in dst.chunks_exact_mut(8).zip(cov.chunks_exact(8)) {
+    let c8 = _mm_cvtsi64_si128(u64::from_le_bytes(cpx.try_into().unwrap_or([0; 8])) as i64);
+    let mut factor = _mm256_cvtepu8_epi16(c8);
+    if inverted {
+      factor = _mm256_sub_epi16(full, factor);
+    }
+    factor = div255_round(_mm256_mullo_epi16(factor, op));
+    if subtract {
+      factor = _mm256_sub_epi16(full, factor);
+    }
+    // Pack 8 u16 factors to 8 bytes (duplicated in both 128-bit halves),
+    // broadcast, then replicate each byte across its pixel's 4 lanes.
+    let f8 = _mm_packus_epi16(_mm256_castsi256_si128(factor), _mm256_castsi256_si128(factor));
+    let rep = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(f8), rep_shuf);
+    let d = load(dpx.as_ptr().cast());
+    let l = div255_round(_mm256_mullo_epi16(lo(d), lo(rep)));
+    let h = div255_round(_mm256_mullo_epi16(hi(d), hi(rep)));
     store(dpx.as_mut_ptr().cast(), pack(l, h));
   }
 }

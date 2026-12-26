@@ -280,15 +280,26 @@ impl ShapeWalker<'_> {
                 *miter_limit,
                 &mut self.scratch.pts_pool,
                 &mut self.scratch.stroke_segments,
+                &mut self.scratch.stroke_anchors,
                 target,
                 solo,
                 &self.scratch.budget,
               )?;
             } else {
-              for (piece, piece_anchors) in crate::geometry::dash_polyline_bounded(&contour.points, &contour.anchors, *closed, pattern, *dash_offset, &self.scratch.budget)? {
+              crate::geometry::dash_polyline_into(
+                &contour.points,
+                &contour.anchors,
+                *closed,
+                pattern,
+                *dash_offset,
+                &self.scratch.budget,
+                &mut self.scratch.dash_pieces,
+                &mut self.scratch.dash_piece_pool,
+              )?;
+              for (piece, piece_anchors) in &self.scratch.dash_pieces {
                 stroke_polyline(
-                  &piece,
-                  &piece_anchors,
+                  piece,
+                  piece_anchors,
                   false,
                   *hw,
                   *cap,
@@ -296,10 +307,17 @@ impl ShapeWalker<'_> {
                   *miter_limit,
                   &mut self.scratch.pts_pool,
                   &mut self.scratch.stroke_segments,
+                  &mut self.scratch.stroke_anchors,
                   target,
                   false,
                   &self.scratch.budget,
                 )?;
+              }
+              // Return the piece buffers for reuse by the next contour/frame.
+              for mut piece in self.scratch.dash_pieces.drain(..) {
+                piece.0.clear();
+                piece.1.clear();
+                self.scratch.dash_piece_pool.push(piece);
               }
             }
           }
