@@ -4,3 +4,4 @@ md/
 target/
 __pycache__/
 .opencode/
+.pgo/

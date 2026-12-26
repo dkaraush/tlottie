@@ -491,14 +491,7 @@ fn modulate_uniform_range(pixels: &mut [u32], width: usize, y: usize, x0: usize,
   let Some(span) = pixels.get_mut(lo..hi) else {
     return;
   };
-  if factor == 0 {
-    span.fill(0);
-    return;
-  }
-  let mask = [factor];
-  for pixel in span {
-    modulate(core::slice::from_mut(pixel), &mask);
-  }
+  crate::simd::modulate_uniform(span, factor);
 }
 
 fn modulate_single_mask_rows(pixels: &mut [u32], mask: &mut [u8], width: usize, rows: &[RowBounds], mode: u8, inverted: bool, opacity: u8) {

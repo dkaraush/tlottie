@@ -468,3 +468,85 @@ fn apply_matte_alpha_matches_scalar() {
     }
   }
 }
+
+#[test]
+fn modulate_matches_scalar() {
+  let mut rng = Rng(0x0bad_c0de_dead_beef);
+  for len in [1usize, 3, 7, 8, 15, 16, 17, 31, 64, 257] {
+    for _case in 0..200 {
+      let mask: Vec<u8> = (0..len)
+        .map(|_| match rng.next() % 4 {
+          0 => 0,
+          1 => 255,
+          _ => rng.next() as u8,
+        })
+        .collect();
+      let base: Vec<u32> = (0..len).map(|_| premult(rng.next() as u32)).collect();
+      let mut a = base.clone();
+      let mut b = base.clone();
+      modulate(&mut a, &mask);
+      modulate_scalar(&mut b, &mask);
+      assert_eq!(a, b, "len={len}");
+    }
+  }
+}
+
+#[test]
+fn apply_matte_luma_matches_scalar() {
+  let mut rng = Rng(0x1a2b_3c4d_5e6f_7081);
+  // One source pixel per (alpha, channel) pair: every unpremultiply input
+  // the scalar integer division can see, including non-premultiplied values.
+  let mut sweep: Vec<u32> = Vec::with_capacity(256 * 256);
+  for a in 0..=255u32 {
+    for x in 0..=255u32 {
+      sweep.push((a << 24) | (x << 16) | (((x * 7 + 3) & 0xff) << 8) | ((x * 13 + 5) & 0xff));
+    }
+  }
+  for (low_w, high_w) in [(299u32, 114u32), (114u32, 299u32)] {
+    for inverted in [false, true] {
+      for len in [1usize, 3, 7, 8, 15, 16, 17, 64, 257] {
+        for _case in 0..40 {
+          let src: Vec<u32> = (0..len)
+            .map(|i| if i % 3 == 0 { rng.next() as u32 } else { sweep[(rng.next() as usize) % sweep.len()] })
+            .collect();
+          let base: Vec<u32> = (0..len).map(|_| premult(rng.next() as u32)).collect();
+          let mut a = base.clone();
+          let mut b = base.clone();
+          apply_matte_luma(&mut a, &src, low_w, high_w, inverted);
+          apply_matte_luma_scalar(&mut b, &src, low_w, high_w, inverted);
+          assert_eq!(a, b, "len={len} w=({low_w},{high_w}) inv={inverted}");
+        }
+      }
+      // Exhaustive sweep over every (alpha, channel) pair in 8-pixel chunks.
+      let mut src = sweep.clone();
+      while src.len() % 8 != 0 {
+        src.push(0);
+      }
+      let base: Vec<u32> = (0..src.len()).map(|_| premult(rng.next() as u32)).collect();
+      let mut a = base.clone();
+      let mut b = base.clone();
+      apply_matte_luma(&mut a, &src, low_w, high_w, inverted);
+      apply_matte_luma_scalar(&mut b, &src, low_w, high_w, inverted);
+      assert_eq!(a, b, "exhaustive sweep w=({low_w},{high_w}) inv={inverted}");
+    }
+  }
+}
+
+#[test]
+fn modulate_uniform_matches_scalar() {
+  let mut rng = Rng(0x5a5a_1234_9876_fedc);
+  for len in [1usize, 3, 7, 8, 15, 16, 17, 31, 64, 257] {
+    for factor in 0..=255u8 {
+      let base: Vec<u32> = (0..len).map(|_| premult(rng.next() as u32)).collect();
+      let mut a = base.clone();
+      let mut b = base.clone();
+      modulate_uniform(&mut a, factor);
+      modulate_uniform_scalar(&mut b, factor);
+      assert_eq!(a, b, "len={len} factor={factor}");
+      // A uniform factor must equal modulate() driven by a constant mask.
+      let mut c = base.clone();
+      modulate(&mut c, &vec![factor; len]);
+      assert_eq!(a, c, "uniform vs mask len={len} factor={factor}");
+    }
+  }
+}

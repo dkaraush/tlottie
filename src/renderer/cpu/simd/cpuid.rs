@@ -1,9 +1,10 @@
-//! Runtime x86 feature detection for builds without `std`.
+//! Runtime x86 feature detection, shared by `std` and `no_std` builds.
 //!
-//! `is_x86_feature_detected!` lives in `std`, so a `no_std` build would
-//! otherwise be stuck on the SSE2 kernels no matter what the CPU can do.
-//! This reproduces the parts of it the vector kernels need, straight from
-//! `CPUID` and `XGETBV`.
+//! `is_x86_feature_detected!` lives in `std`; reading `CPUID` directly keeps
+//! `no_std` from being stuck on the SSE2 kernels, and routing `std` through
+//! the same relaxed-atomic cache keeps per-span dispatch to one load instead
+//! of the `OnceLock` guard branch. This reproduces the parts of it the vector
+//! kernels need, straight from `CPUID` and `XGETBV`.
 //!
 //! Checking the CPUID feature bit alone is not enough: the wider register
 //! files only exist if the OS has enabled saving them across context
@@ -15,10 +16,6 @@
 //! drifting apart.
 
 #![allow(unsafe_code)]
-// Only the `no_std` dispatch calls into here, but the module stays compiled
-// under `std` so the agreement test below can run against the very detector
-// it has to match. Without that test the two paths could drift silently.
-#![cfg_attr(feature = "std", allow(dead_code))]
 
 use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
 use core::sync::atomic::{AtomicU8, Ordering};
