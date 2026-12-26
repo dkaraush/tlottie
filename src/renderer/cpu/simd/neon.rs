@@ -3,9 +3,11 @@
 //! stays <= 65407.
 
 use core::arch::aarch64::{
-  float32x4_t, uint16x8_t, uint32x4_t, uint8x16_t, uint8x8x4_t, vabsq_f32, vaddq_f32, vaddq_u16, vandq_u32, vbslq_u32, vceqq_u16, vcgeq_f32, vcltq_f32, vcombine_u8, vcvtq_u32_f32, vdupq_n_f32,
-  vdupq_n_u16, vdupq_n_u32, vget_high_u8, vget_low_u8, vgetq_lane_u32, vld1_u8, vld1q_f32, vld1q_u8, vld4_u8, vmaxq_f32, vmaxq_u16, vminq_f32, vminq_u16, vminv_u8, vminvq_u16, vmovl_u8, vmovn_u16,
-  vmulq_f32, vmulq_u16, vnegq_f32, vshrq_n_u16, vsqrtq_f32, vst1q_u32, vst1q_u8, vst4_u8, vsubq_f32, vsubq_u16,
+  float32x4_t, uint16x8_t, uint32x4_t, uint8x16_t, uint8x8x4_t, vabsq_f32, vaddq_f32, vaddq_u16, vaddq_u32, vandq_u32, vbslq_u32, vceqq_u16, vceqq_u32, vceqq_u8, vcgeq_f32, vcgtq_u32, vcltq_f32,
+  vcombine_u16, vcombine_u32, vcombine_u8, vcvtq_f32_u32, vcvtq_u32_f32, vdivq_f32, vdup_n_u32, vdupq_n_f32, vdupq_n_u16, vdupq_n_u32, vdupq_n_u8, vget_high_u32, vget_high_u8, vget_low_u32, vget_low_u8,
+  vgetq_lane_u32, vld1_u8, vld1q_f32, vld1q_u32, vld1q_u8, vld4_u8, vmaxq_f32, vmaxq_u16, vmaxq_u32, vminq_f32, vminq_u16, vminq_u32, vminv_u8, vminvq_u16, vminvq_u32, vminvq_u8, vmull_u32, vmovl_u8,
+  vmovn_u16, vmulq_f32, vmulq_u16, vmulq_u32, vnegq_f32, vqmovn_u32, vqmovn_u64, vreinterpretq_u8_u32, vshrq_n_u16, vshrq_n_u32, vshrq_n_u64, vsqrtq_f32, vst1q_u32, vst1q_u8, vst4_u8, vsubq_f32, vsubq_u16,
+  vsubq_u32, vzip1q_u16, vzip1q_u8, vzip2q_u16,
 };
 
 /// Exact `(n + 127) / 255` on u16 lanes (n <= 65025).
@@ -651,5 +653,116 @@ pub(super) fn focal_lut_over_neon(dst: &mut [u32], lut: &[u32], g0x: f32, g0y: f
       kf = vaddq_f32(kf, four);
     }
     blend8_over_k255(dpx, &src);
+  }
+}
+
+/// Per-pixel modulation by an 8-bit mask, 4 pixels per iteration. Two
+/// `vzip1q_u8` passes replicate each mask byte across its pixel's four
+/// channel lanes (the NEON equivalent of the SSE2 `punpck` doubling).
+/// Uniform chunks take the scalar shortcuts in vector form: all-255 skips
+/// the pixel (the multiply would be the identity), all-0 stores zeros.
+#[target_feature(enable = "neon")]
+pub(super) fn modulate_neon(dst: &mut [u32], mask: &[u8]) {
+  for (dpx, mpx) in dst.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+    let mw = u32::from_le_bytes(mpx.try_into().unwrap_or([0; 4]));
+    let bytes = vreinterpretq_u8_u32(vdupq_n_u32(mw));
+    let dup = vzip1q_u8(bytes, bytes);
+    let rep = vzip1q_u8(dup, dup);
+    if vminvq_u8(vceqq_u8(rep, vdupq_n_u8(255))) == 0xff {
+      continue;
+    }
+    if vminvq_u8(vceqq_u8(rep, vdupq_n_u8(0))) == 0xff {
+      #[allow(unsafe_code)]
+      unsafe {
+        vst1q_u32(dpx.as_mut_ptr().cast(), vdupq_n_u32(0))
+      };
+      continue;
+    }
+    let ml = vmovl_u8(vget_low_u8(rep));
+    let mh = vmovl_u8(vget_high_u8(rep));
+    #[allow(unsafe_code)]
+    let d = unsafe { vld1q_u8(dpx.as_ptr().cast()) };
+    let (dl, dh) = alpha_unpack(d);
+    let out = alpha_pack(div255_round(vmulq_u16(dl, ml)), div255_round(vmulq_u16(dh, mh)));
+    #[allow(unsafe_code)]
+    unsafe {
+      vst1q_u8(dpx.as_mut_ptr().cast(), out)
+    };
+  }
+}
+
+/// Luma matte (kinds 3/4), 4 pixels per iteration. Same exact algorithm as
+/// the AVX2 kernel: opaque chunks skip the unpremultiply, non-opaque ones
+/// use `trunc(x * 255 / a)` in f32 (exact for every x, a <= 255), the
+/// weighted sum fits u32, and `/ 1000` is the exact magic multiply
+/// `floor(sum * 274877907 / 2^38)` done with widening u32->u64 multiplies.
+/// The per-pixel factor is widened and replicated across each pixel's four
+/// channel lanes with two `vzip` passes, then applied like `modulate`.
+#[target_feature(enable = "neon")]
+pub(super) fn apply_matte_luma_neon(dst: &mut [u32], src: &[u32], low_weight: u32, high_weight: u32, inverted: bool) {
+  let byte_mask = vdupq_n_u32(0xff);
+  let w_low = vdupq_n_u32(low_weight);
+  let w_g = vdupq_n_u32(587);
+  let w_high = vdupq_n_u32(high_weight);
+  let full = vdupq_n_u32(255);
+  let zero = vdupq_n_u32(0);
+  let one = vdupq_n_u32(1);
+  let k255 = vdupq_n_f32(255.0);
+  let magic = vdup_n_u32(274_877_907);
+  for (dpx, spx) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+    #[allow(unsafe_code)]
+    let s = unsafe { vld1q_u32(spx.as_ptr().cast()) };
+    let low = vandq_u32(s, byte_mask);
+    let g = vandq_u32(vshrq_n_u32::<8>(s), byte_mask);
+    let high = vandq_u32(vshrq_n_u32::<16>(s), byte_mask);
+    let a = vshrq_n_u32::<24>(s);
+    let nonzero = vcgtq_u32(a, zero);
+    let (q_low, q_g, q_high) = if vminvq_u32(vceqq_u32(a, full)) == 0xffff_ffff {
+      (low, g, high)
+    } else {
+      let a_f = vcvtq_f32_u32(vmaxq_u32(a, one));
+      (
+        vcvtq_u32_f32(vdivq_f32(vmulq_f32(vcvtq_f32_u32(low), k255), a_f)),
+        vcvtq_u32_f32(vdivq_f32(vmulq_f32(vcvtq_f32_u32(g), k255), a_f)),
+        vcvtq_u32_f32(vdivq_f32(vmulq_f32(vcvtq_f32_u32(high), k255), a_f)),
+      )
+    };
+    let sum = vaddq_u32(vaddq_u32(vmulq_u32(q_low, w_low), vmulq_u32(q_g, w_g)), vmulq_u32(q_high, w_high));
+    let quot = vcombine_u32(
+      vqmovn_u64(vshrq_n_u64::<38>(vmull_u32(vget_low_u32(sum), magic))),
+      vqmovn_u64(vshrq_n_u64::<38>(vmull_u32(vget_high_u32(sum), magic))),
+    );
+    let luma = vandq_u32(vminq_u32(quot, full), nonzero);
+    let factor = if inverted { vsubq_u32(full, luma) } else { luma };
+    let f16 = vqmovn_u32(factor);
+    let a16 = vcombine_u16(f16, f16);
+    let b16 = vzip1q_u16(a16, a16);
+    let ml = vzip1q_u16(b16, b16);
+    let mh = vzip2q_u16(b16, b16);
+    #[allow(unsafe_code)]
+    let d = unsafe { vld1q_u8(dpx.as_ptr().cast()) };
+    let (dl, dh) = alpha_unpack(d);
+    let out = alpha_pack(div255_round(vmulq_u16(dl, ml)), div255_round(vmulq_u16(dh, mh)));
+    #[allow(unsafe_code)]
+    unsafe {
+      vst1q_u8(dpx.as_mut_ptr().cast(), out)
+    };
+  }
+}
+
+/// Uniform-factor modulation, 4 pixels per iteration (see
+/// [`super::modulate_uniform`]).
+#[target_feature(enable = "neon")]
+pub(super) fn modulate_uniform_neon(dst: &mut [u32], factor: u8) {
+  let f = vdupq_n_u16(u16::from(factor));
+  for dpx in dst.chunks_exact_mut(4) {
+    #[allow(unsafe_code)]
+    let d = unsafe { vld1q_u8(dpx.as_ptr().cast()) };
+    let (dl, dh) = alpha_unpack(d);
+    let out = alpha_pack(div255_round(vmulq_u16(dl, f)), div255_round(vmulq_u16(dh, f)));
+    #[allow(unsafe_code)]
+    unsafe {
+      vst1q_u8(dpx.as_mut_ptr().cast(), out)
+    };
   }
 }

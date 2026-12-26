@@ -32,9 +32,9 @@
 //! `#[target_feature(enable = "sse2")]` function.
 
 use core::arch::x86_64::{
-  __m128, __m128i, _mm_add_epi16, _mm_add_ps, _mm_and_ps, _mm_and_si128, _mm_andnot_ps, _mm_andnot_si128, _mm_castps_si128, _mm_castsi128_ps, _mm_cmpeq_epi16, _mm_cmpeq_epi32, _mm_cmpge_ps,
+  __m128, __m128i, _mm_add_epi16, _mm_add_ps, _mm_and_ps, _mm_and_si128, _mm_andnot_ps, _mm_andnot_si128, _mm_castps_si128, _mm_castsi128_ps, _mm_cmpeq_epi16, _mm_cmpeq_epi32, _mm_cmpeq_epi8, _mm_cmpge_ps,
   _mm_cmplt_ps, _mm_cmpunord_ps, _mm_cvtsi32_si128, _mm_cvttps_epi32, _mm_loadu_si128, _mm_max_epi16, _mm_max_ps, _mm_min_epi16, _mm_min_ps, _mm_movemask_epi8, _mm_mul_ps, _mm_mullo_epi16, _mm_or_ps,
-  _mm_or_si128, _mm_packus_epi16, _mm_set1_epi16, _mm_set1_epi32, _mm_set1_ps, _mm_setr_epi16, _mm_setr_ps, _mm_setzero_ps, _mm_setzero_si128, _mm_shufflehi_epi16, _mm_shufflelo_epi16, _mm_sqrt_ps,
+  _mm_or_si128, _mm_packus_epi16, _mm_set1_epi16, _mm_set1_epi32, _mm_set1_epi8, _mm_set1_ps, _mm_setr_epi16, _mm_setr_ps, _mm_setzero_ps, _mm_setzero_si128, _mm_shufflehi_epi16, _mm_shufflelo_epi16, _mm_sqrt_ps,
   _mm_srli_epi16, _mm_storeu_si128, _mm_sub_epi16, _mm_sub_ps, _mm_unpackhi_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi8,
 };
 
@@ -511,5 +511,46 @@ pub(super) fn focal_lut_over_sse2(dst: &mut [u32], lut: &[u32], g0x: f32, g0y: f
     let valid = _mm_and_ps(_mm_and_ps(_mm_cmpge_ps(det, zero), _mm_cmpge_ps(_mm_mul_ps(rv, root), zero)), _mm_cmplt_ps(abs_ps(root), inf));
     lut_blend_over_k255(chunk, lut, lut_indices(root, valid, scalev));
     kf = _mm_add_ps(kf, four);
+  }
+}
+
+/// Per-pixel modulation by an 8-bit mask, 4 pixels per iteration. The mask
+/// bytes are replicated across each pixel's four channel lanes with the same
+/// `punpck` doubling as the coverage factors in `fill_span_solid_sse2`.
+/// Uniform chunks take the scalar shortcuts in vector form: all-255 skips
+/// the pixel (the multiply would be the identity), all-0 stores zeros.
+#[target_feature(enable = "sse2")]
+pub(super) fn modulate_sse2(dst: &mut [u32], mask: &[u8]) {
+  let zero = _mm_setzero_si128();
+  let ones = _mm_set1_epi8(-1);
+  for (dpx, mpx) in dst.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+    let mw = u32::from_le_bytes(mpx.try_into().unwrap_or([0; 4]));
+    let m = _mm_cvtsi32_si128(mw as i32);
+    if _mm_movemask_epi8(_mm_cmpeq_epi8(m, ones)) & 0x0f == 0x0f {
+      continue;
+    }
+    if _mm_movemask_epi8(_mm_cmpeq_epi8(m, zero)) & 0x0f == 0x0f {
+      store(dpx.as_mut_ptr().cast(), zero);
+      continue;
+    }
+    let dup = _mm_unpacklo_epi8(m, m);
+    let rep = _mm_unpacklo_epi16(dup, dup);
+    let d = load(dpx.as_ptr().cast());
+    let l = div255_round(_mm_mullo_epi16(lo(d), lo(rep)));
+    let h = div255_round(_mm_mullo_epi16(hi(d), hi(rep)));
+    store(dpx.as_mut_ptr().cast(), _mm_packus_epi16(l, h));
+  }
+}
+
+/// Uniform-factor modulation, 4 pixels per iteration (see
+/// [`super::modulate_uniform`]).
+#[target_feature(enable = "sse2")]
+pub(super) fn modulate_uniform_sse2(dst: &mut [u32], factor: u8) {
+  let f = _mm_set1_epi16(i16::from(factor));
+  for dpx in dst.chunks_exact_mut(4) {
+    let d = load(dpx.as_ptr().cast());
+    let l = div255_round(_mm_mullo_epi16(lo(d), f));
+    let h = div255_round(_mm_mullo_epi16(hi(d), f));
+    store(dpx.as_mut_ptr().cast(), _mm_packus_epi16(l, h));
   }
 }

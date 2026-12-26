@@ -24,15 +24,14 @@ const SIMD_MIN_SPAN: usize = 16;
 
 /// Cached (once per process) runtime AVX2 availability. CPUs without AVX2
 /// fall back to the SSE2 kernels; every x86_64 core has at least SSE2.
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
-fn use_avx2() -> bool {
-  static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-  *CACHE.get_or_init(|| std::is_x86_feature_detected!("avx2"))
-}
-
-/// `is_x86_feature_detected!` is a `std` macro, so `no_std` reads CPUID
-/// directly. See [`cpuid`] — a `std` test pins the two to the same answer.
-#[cfg(all(target_arch = "x86_64", not(feature = "std")))]
+///
+/// Both `std` and `no_std` builds go through [`cpuid`]'s relaxed-atomic
+/// cache: the `OnceLock` `std` path used to add a guard branch and an
+/// initialization check to every span dispatch, and spans are short enough
+/// that the check was measurable. A `std` test pins this to
+/// `is_x86_feature_detected!`, so the two detectors cannot drift.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
 fn use_avx2() -> bool {
   cpuid::avx2()
 }
@@ -41,23 +40,12 @@ fn use_avx2() -> bool {
 /// `#[target_feature(enable = ...)]` set the AVX-512 kernels declare — `avx2`,
 /// `avx512f`, `avx512bw`, `avx512dq`, `avx512vl` — so every dispatched
 /// function is safe on the running CPU; otherwise the AVX2 kernels run.
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
-fn use_avx512() -> bool {
-  static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-  *CACHE.get_or_init(|| {
-    std::is_x86_feature_detected!("avx2")
-      && std::is_x86_feature_detected!("avx512f")
-      && std::is_x86_feature_detected!("avx512bw")
-      && std::is_x86_feature_detected!("avx512dq")
-      && std::is_x86_feature_detected!("avx512vl")
-  })
-}
-
-/// See [`use_avx2`]: CPUID directly when there is no `std` to ask.
-#[cfg(all(target_arch = "x86_64", not(feature = "std")))]
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
 fn use_avx512() -> bool {
   cpuid::avx512()
 }
+
 /// Coverage-modulated solid source-over: for each pixel,
 /// `ca = (cov*sa+127)/255`, source channels scaled by `ca`, then
 /// premultiplied source-over into `dst`. `sr/sg/sb/sa` are 0..=255.
@@ -1604,6 +1592,205 @@ fn alpha_mask_combine_scalar(dst: &mut [u8], src: &[u8], mode: u8, inverted: boo
   }
 }
 
+/// Per-pixel modulation of premultiplied pixels by an 8-bit mask: every
+/// channel becomes `div255(channel * mask)`. Bit-exact with the scalar loop,
+/// including the mask 0 / 255 shortcuts (`x * 255` rounds back to `x`,
+/// `x * 0` is 0), so the shortcuts are only a scalar-side fast path.
+///
+/// Mask planes cover the active dirty box, so rows are usually long and the
+/// vector path applies to the bulk of the work; short tails stay scalar.
+pub(crate) fn modulate(dst: &mut [u32], mask: &[u8]) {
+  let n = dst.len().min(mask.len());
+  #[cfg(target_arch = "aarch64")]
+  if n >= SIMD_MIN_SPAN {
+    let full = n - n % 4;
+    let (head, tail) = dst[..n].split_at_mut(full);
+    // SAFETY: NEON is mandatory on aarch64; the kernel processes whole 4-pixel chunks.
+    #[allow(unsafe_code)]
+    unsafe {
+      neon::modulate_neon(head, &mask[..full])
+    };
+    modulate_scalar(tail, &mask[full..n]);
+    return;
+  }
+  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+  if n >= SIMD_MIN_SPAN {
+    let full = n - n % 4;
+    let (head, tail) = dst[..n].split_at_mut(full);
+    wasm128::modulate_wasm(head, &mask[..full]);
+    modulate_scalar(tail, &mask[full..n]);
+    return;
+  }
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  if n >= SIMD_MIN_SPAN {
+    let use_avx2 = use_avx2();
+    let full = n - n % if use_avx2 { 8 } else { 4 };
+    let (head, tail) = dst[..n].split_at_mut(full);
+    if use_avx2 {
+      // SAFETY: `use_avx2` gates on `is_x86_feature_detected!("avx2")`.
+      #[allow(unsafe_code)]
+      unsafe {
+        avx2::modulate_avx2(head, &mask[..full])
+      };
+    } else {
+      // SAFETY: SSE2 is part of the x86_64 baseline.
+      #[allow(unsafe_code)]
+      unsafe {
+        sse2::modulate_sse2(head, &mask[..full])
+      };
+    }
+    modulate_scalar(tail, &mask[full..n]);
+    return;
+  }
+  modulate_scalar(&mut dst[..n], &mask[..n]);
+}
+
+/// Uniform-factor variant of [`modulate`]: every pixel is scaled by the same
+/// 8-bit factor. The mask rasterizer's uniform spans (inverted masks, mask
+/// opacity < 100, AA edge spans) hit this in long runs; the old code called
+/// the per-pixel scalar loop one pixel at a time there.
+pub(crate) fn modulate_uniform(dst: &mut [u32], factor: u8) {
+  let n = dst.len();
+  if factor == 255 || n == 0 {
+    return;
+  }
+  if factor == 0 {
+    dst.fill(0);
+    return;
+  }
+  #[cfg(target_arch = "aarch64")]
+  if n >= SIMD_MIN_SPAN {
+    let full = n - n % 4;
+    let (head, tail) = dst.split_at_mut(full);
+    // SAFETY: NEON is mandatory on aarch64; the kernel processes whole 4-pixel chunks.
+    #[allow(unsafe_code)]
+    unsafe {
+      neon::modulate_uniform_neon(head, factor)
+    };
+    modulate_uniform_scalar(tail, factor);
+    return;
+  }
+  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+  if n >= SIMD_MIN_SPAN {
+    let full = n - n % 4;
+    let (head, tail) = dst.split_at_mut(full);
+    wasm128::modulate_uniform_wasm(head, factor);
+    modulate_uniform_scalar(tail, factor);
+    return;
+  }
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  if n >= SIMD_MIN_SPAN {
+    let use_avx2 = use_avx2();
+    let full = n - n % if use_avx2 { 8 } else { 4 };
+    let (head, tail) = dst.split_at_mut(full);
+    if use_avx2 {
+      // SAFETY: `use_avx2` gates on `is_x86_feature_detected!("avx2")`.
+      #[allow(unsafe_code)]
+      unsafe {
+        avx2::modulate_uniform_avx2(head, factor)
+      };
+    } else {
+      // SAFETY: SSE2 is part of the x86_64 baseline.
+      #[allow(unsafe_code)]
+      unsafe {
+        sse2::modulate_uniform_sse2(head, factor)
+      };
+    }
+    modulate_uniform_scalar(tail, factor);
+    return;
+  }
+  modulate_uniform_scalar(dst, factor);
+}
+
+fn modulate_uniform_scalar(dst: &mut [u32], factor: u8) {
+  let m = u32::from(factor);
+  for px in dst.iter_mut() {
+    let p = *px;
+    let a = modulate_div255(((p >> 24) & 0xff) * m);
+    let r = modulate_div255(((p >> 16) & 0xff) * m);
+    let g = modulate_div255(((p >> 8) & 0xff) * m);
+    let b = modulate_div255((p & 0xff) * m);
+    *px = (a << 24) | (r << 16) | (g << 8) | b;
+  }
+}
+
+/// Single-mask factor applied straight from coverage bytes: computes
+/// `single_mask_factor(cov, mode, inverted, opacity)` per pixel and modulates
+/// `dst` by it, fusing the former `prepare_single_mask` pass (a scalar loop
+/// that rewrote the whole coverage plane) with the modulate pass.
+///
+/// `mode` is the Lottie mask mode byte: `b's'` inverts the contribution, any
+/// other effective mode (`a`, `i`, `f`) uses it directly — matching the
+/// scalar `single_mask_factor`.
+pub(crate) fn modulate_coverage(dst: &mut [u32], cov: &[u8], mode: u8, inverted: bool, opacity: u8) {
+  let n = dst.len().min(cov.len());
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  if n >= SIMD_MIN_SPAN && use_avx2() {
+    let full = n - n % 8;
+    let (head, tail) = dst[..n].split_at_mut(full);
+    // SAFETY: `use_avx2` gates on `is_x86_feature_detected!("avx2")`.
+    #[allow(unsafe_code)]
+    unsafe {
+      avx2::modulate_coverage_avx2(head, &cov[..full], mode, inverted, opacity)
+    };
+    modulate_coverage_scalar(tail, &cov[full..n], mode, inverted, opacity);
+    return;
+  }
+  modulate_coverage_scalar(&mut dst[..n], &cov[..n], mode, inverted, opacity);
+}
+
+fn modulate_coverage_scalar(dst: &mut [u32], cov: &[u8], mode: u8, inverted: bool, opacity: u8) {
+  let subtract = mode == b's';
+  let op = u32::from(opacity);
+  for (px, &sample) in dst.iter_mut().zip(cov.iter()) {
+    let mut contribution = u32::from(sample);
+    if inverted {
+      contribution = 255 - contribution;
+    }
+    contribution = modulate_div255(contribution * op);
+    let factor = if subtract { 255 - contribution } else { contribution };
+    if factor == 255 {
+      continue;
+    }
+    if factor == 0 {
+      *px = 0;
+      continue;
+    }
+    let p = *px;
+    let a = modulate_div255(((p >> 24) & 0xff) * factor);
+    let r = modulate_div255(((p >> 16) & 0xff) * factor);
+    let g = modulate_div255(((p >> 8) & 0xff) * factor);
+    let b = modulate_div255((p & 0xff) * factor);
+    *px = (a << 24) | (r << 16) | (g << 8) | b;
+  }
+}
+
+/// Exact `(x + 127) / 255` for x <= 65025 — the same rounding the u16 SIMD
+/// lanes compute, so the scalar oracle and the kernels agree bit for bit.
+#[inline]
+fn modulate_div255(x: u32) -> u32 {
+  (x + 127) / 255
+}
+
+fn modulate_scalar(dst: &mut [u32], mask: &[u8]) {
+  for (px, &mk) in dst.iter_mut().zip(mask.iter()) {
+    if mk == 255 {
+      continue;
+    }
+    if mk == 0 {
+      *px = 0;
+      continue;
+    }
+    let m = u32::from(mk);
+    let p = *px;
+    let a = modulate_div255(((p >> 24) & 0xff) * m);
+    let r = modulate_div255(((p >> 16) & 0xff) * m);
+    let g = modulate_div255(((p >> 8) & 0xff) * m);
+    let b = modulate_div255((p & 0xff) * m);
+    *px = (a << 24) | (r << 16) | (g << 8) | b;
+  }
+}
+
 /// Alpha matting of a `u32` RGBA surface: every channel of `dst` is scaled by
 /// `(alpha * opacity + 127) / 255` (or its inverse when `inverted`), where
 /// `alpha` is the source pixel's alpha. Matches `executor::apply_matte` kinds
@@ -1684,6 +1871,96 @@ fn apply_matte_alpha_scalar(dst: &mut [u32], src: &[u32], source_opacity: u8, in
     let b = ((p & 0xff) * factor + 127) / 255;
     *d = (a << 24) | (r << 16) | (g << 8) | b;
   }
+}
+
+/// Luma matte (kinds 3/4): every channel of `dst` is scaled by the matte
+/// pixel's luma factor. `low_weight`/`high_weight` select the Rec.601 weights
+/// for the channel order (299/114 for RGBA, 114/299 for BGRA); the luma of a
+/// premultiplied pixel is computed after unpremultiplying, exactly like
+/// rlottie (the matte's own alpha does not scale the luma).
+///
+/// The AVX2 and NEON kernels are exact for every input, including
+/// non-premultiplied pixels: unpremultiply is an exact truncated `x*255/a`
+/// (f32 rounding cannot cross an integer boundary here), the weighted sum
+/// fits in 32 bits, and `/1000` is an exact magic multiply over every
+/// reachable sum. Other targets (wasm, SSE2-only x86) use the scalar path.
+pub(crate) fn apply_matte_luma(dst: &mut [u32], src: &[u32], low_weight: u32, high_weight: u32, inverted: bool) {
+  let n = dst.len().min(src.len());
+  #[cfg(target_arch = "aarch64")]
+  if n >= SIMD_MIN_SPAN {
+    let full = n - n % 4;
+    let (head, tail) = dst[..n].split_at_mut(full);
+    // SAFETY: NEON is mandatory on aarch64; the kernel processes whole 4-pixel chunks.
+    #[allow(unsafe_code)]
+    unsafe {
+      neon::apply_matte_luma_neon(head, &src[..full], low_weight, high_weight, inverted)
+    };
+    apply_matte_luma_scalar(tail, &src[full..n], low_weight, high_weight, inverted);
+    return;
+  }
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  if n >= SIMD_MIN_SPAN && use_avx2() {
+    let full = n - n % 8;
+    let (head, tail) = dst[..n].split_at_mut(full);
+    // SAFETY: `use_avx2` gates on `is_x86_feature_detected!("avx2")`.
+    #[allow(unsafe_code)]
+    unsafe {
+      avx2::apply_matte_luma_avx2(head, &src[..full], low_weight, high_weight, inverted)
+    };
+    apply_matte_luma_scalar(tail, &src[full..n], low_weight, high_weight, inverted);
+    return;
+  }
+  apply_matte_luma_scalar(&mut dst[..n], &src[..n], low_weight, high_weight, inverted);
+}
+
+/// Exact `(x + 127) / 255` for x <= 65025 — the same rounding the u16 SIMD
+/// lanes compute, so the scalar oracle and the kernels agree bit for bit.
+#[inline]
+fn matte_div255(x: u32) -> u32 {
+  (x + 127) / 255
+}
+
+fn apply_matte_luma_scalar(dst: &mut [u32], src: &[u32], low_weight: u32, high_weight: u32, inverted: bool) {
+  for (d, &s) in dst.iter_mut().zip(src.iter()) {
+    let p = *d;
+    if p == 0 {
+      continue;
+    }
+    let scaled_alpha = luma_premult_weights_scalar(s, low_weight, high_weight);
+    let factor = if inverted { 255 - scaled_alpha } else { scaled_alpha };
+    if factor == 255 {
+      continue;
+    }
+    if factor == 0 {
+      *d = 0;
+      continue;
+    }
+    let a = matte_div255(((p >> 24) & 0xff) * factor);
+    let r = matte_div255(((p >> 16) & 0xff) * factor);
+    let g = matte_div255(((p >> 8) & 0xff) * factor);
+    let b = matte_div255((p & 0xff) * factor);
+    *d = (a << 24) | (r << 16) | (g << 8) | b;
+  }
+}
+
+/// Luma of a premultiplied pixel, rlottie semantics: unpremultiply, then
+/// Rec.601 weights on the straight color (the matte's own alpha does not
+/// scale the luma).
+#[inline]
+fn luma_premult_weights_scalar(p: u32, low_weight: u32, high_weight: u32) -> u32 {
+  let a = (p >> 24) & 0xff;
+  if a == 0 {
+    return 0;
+  }
+  let mut low = p & 0xff;
+  let mut g = (p >> 8) & 0xff;
+  let mut high = (p >> 16) & 0xff;
+  if a != 255 {
+    low = (low * 255) / a;
+    g = (g * 255) / a;
+    high = (high * 255) / a;
+  }
+  ((low * low_weight + g * 587 + high * high_weight) / 1000).min(255)
 }
 
 #[cfg(target_arch = "aarch64")]

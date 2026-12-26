@@ -20,7 +20,8 @@
 //! scalar `lut.get(idx).unwrap_or(0)`.
 
 use core::arch::x86_64::{
-  __m256, __m256i, _mm256_add_epi16, _mm256_add_ps, _mm256_and_ps, _mm256_and_si256, _mm256_andnot_ps, _mm256_andnot_si256, _mm256_castps_si256, _mm256_castsi128_si256, _mm256_castsi256_ps,
+  __m256, __m256i, _mm_cmpeq_epi8, _mm_cvtsi64_si128, _mm_movemask_epi8, _mm_set1_epi8, _mm_setzero_si128, _mm256_add_epi16,
+  _mm_packus_epi16, _mm256_add_epi32, _mm256_blend_epi32, _mm256_broadcastsi128_si256, _mm256_cvtepi32_ps, _mm256_div_ps, _mm256_max_epi32, _mm256_mul_epu32, _mm256_mullo_epi32, _mm256_packus_epi32, _mm256_setr_epi8, _mm256_shuffle_epi8, _mm256_slli_epi64, _mm256_srli_epi32, _mm256_srli_epi64, _mm256_sub_epi32, _mm256_add_ps, _mm256_and_ps, _mm256_and_si256, _mm256_andnot_ps, _mm256_andnot_si256, _mm256_castps_si256, _mm256_castsi128_si256, _mm256_castsi256_ps,
   _mm256_castsi256_si128, _mm256_cmp_ps, _mm256_cmpeq_epi16, _mm256_cmpeq_epi32, _mm256_cmpgt_epi32, _mm256_cvtepu8_epi16, _mm256_cvttps_epi32, _mm256_extracti128_si256, _mm256_inserti128_si256,
   _mm256_loadu_si256, _mm256_mask_i32gather_epi32, _mm256_max_epi16, _mm256_max_ps, _mm256_min_epi16, _mm256_min_epi32, _mm256_min_ps, _mm256_movemask_epi8, _mm256_mul_ps, _mm256_mullo_epi16, _mm256_or_ps,
   _mm256_or_si256, _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setr_epi16, _mm256_setr_ps, _mm256_setzero_ps, _mm256_setzero_si256,
@@ -536,5 +537,157 @@ pub(super) fn fill_span_opaque_avx2(dst: &mut [u32], cov: &[u8], color: u32) {
     } else {
       super::fill_span_solid_scalar(dpx, cpx, (color >> 0) & 0xff, (color >> 8) & 0xff, (color >> 16) & 0xff, 255);
     }
+  }
+}
+
+/// Per-pixel modulation by an 8-bit mask, 8 pixels per iteration. Mask
+/// replication reuses the `unpack` doubling of `fill_span_solid_avx2`.
+/// Uniform chunks take the scalar shortcuts in vector form: all-255 skips
+/// the pixel (the multiply would be the identity), all-0 stores zeros.
+#[target_feature(enable = "avx2")]
+pub(super) fn modulate_avx2(dst: &mut [u32], mask: &[u8]) {
+  for (dpx, mpx) in dst.chunks_exact_mut(8).zip(mask.chunks_exact(8)) {
+    let m8 = _mm_cvtsi64_si128(u64::from_le_bytes(mpx.try_into().unwrap_or([0; 8])) as i64);
+    if _mm_movemask_epi8(_mm_cmpeq_epi8(m8, _mm_set1_epi8(-1))) & 0xff == 0xff {
+      continue;
+    }
+    if _mm_movemask_epi8(_mm_cmpeq_epi8(m8, _mm_setzero_si128())) & 0xff == 0xff {
+      // SAFETY: chunks_exact_mut(8) guarantees 8 writable u32 (32 bytes).
+      #[allow(unsafe_code)]
+      unsafe {
+        _mm256_storeu_si256(dpx.as_mut_ptr().cast(), _mm256_setzero_si256())
+      };
+      continue;
+    }
+    let c0 = _mm_cvtsi32_si128(u32::from_le_bytes(mpx[0..4].try_into().unwrap_or([0; 4])) as i32);
+    let crep0 = _mm_unpacklo_epi16(_mm_unpacklo_epi8(c0, c0), _mm_unpacklo_epi8(c0, c0));
+    let c1 = _mm_cvtsi32_si128(u32::from_le_bytes(mpx[4..8].try_into().unwrap_or([0; 4])) as i32);
+    let crep1 = _mm_unpacklo_epi16(_mm_unpacklo_epi8(c1, c1), _mm_unpacklo_epi8(c1, c1));
+    let rep = _mm256_inserti128_si256(_mm256_castsi128_si256(crep0), crep1, 1);
+    let d = load(dpx.as_ptr().cast());
+    let l = div255_round(_mm256_mullo_epi16(lo(d), lo(rep)));
+    let h = div255_round(_mm256_mullo_epi16(hi(d), hi(rep)));
+    store(dpx.as_mut_ptr().cast(), pack(l, h));
+  }
+}
+
+/// Luma matte (kinds 3/4), 8 pixels per iteration. Mirrors the scalar
+/// `luma_premult_weights` + channel scaling exactly:
+/// - unpremultiply is `trunc(x * 255 / a)` in f32, which lands on the integer
+///   quotient for every `x, a <= 255` (f32 rounding error is far below the
+///   minimum `1/a` distance to an integer boundary, and exact quotients are
+///   representable);
+/// - the weighted sum is exact i32 math (peaks at 65025 * 1000 < i32::MAX);
+/// - `/ 1000` is an exact magic multiply (`floor(s * 274877907 / 2^38)`),
+///   verified over every reachable sum so even non-premultiplied inputs match;
+/// - a == 0 forces luma 0 before the optional inversion, matching the
+///   scalar early return (an inverted zero matte yields factor 255).
+/// The per-pixel factor is replicated across each pixel's four channel lanes
+/// with `vpackusdw`/`vpackuswb` + `vpshufb`, then applied like `modulate`.
+#[target_feature(enable = "avx2")]
+pub(super) fn apply_matte_luma_avx2(dst: &mut [u32], src: &[u32], low_weight: u32, high_weight: u32, inverted: bool) {
+  let byte_mask = _mm256_set1_epi32(0xff);
+  let w_low = _mm256_set1_epi32(low_weight as i32);
+  let w_g = _mm256_set1_epi32(587);
+  let w_high = _mm256_set1_epi32(high_weight as i32);
+  let full = _mm256_set1_epi32(255);
+  let zero = _mm256_setzero_si256();
+  let one = _mm256_set1_epi32(1);
+  let k255 = _mm256_set1_ps(255.0);
+  let magic = _mm256_set1_epi32(274877907);
+  let rep_shuf = _mm256_setr_epi8(
+    0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+  );
+  for (dpx, spx) in dst.chunks_exact_mut(8).zip(src.chunks_exact(8)) {
+    let s = load(spx.as_ptr().cast());
+    let low = _mm256_and_si256(s, byte_mask);
+    let g = _mm256_and_si256(_mm256_srli_epi32::<8>(s), byte_mask);
+    let high = _mm256_and_si256(_mm256_srli_epi32::<16>(s), byte_mask);
+    let a = _mm256_srli_epi32::<24>(s);
+    let nonzero = _mm256_cmpgt_epi32(a, zero);
+    // Opaque matte pixels skip the unpremultiply entirely (scalar `a != 255`
+    // branch), which is the bulk of a solid matte's interior: one compare
+    // per 8 pixels replaces 3 vector divides + 6 converts there.
+    let (q_low, q_g, q_high) = if _mm256_movemask_epi8(_mm256_cmpeq_epi32(a, full)) == -1 {
+      (low, g, high)
+    } else {
+      let a_f = _mm256_cvtepi32_ps(_mm256_max_epi32(a, one));
+      (
+        _mm256_cvttps_epi32(_mm256_div_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(low), k255), a_f)),
+        _mm256_cvttps_epi32(_mm256_div_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(g), k255), a_f)),
+        _mm256_cvttps_epi32(_mm256_div_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(high), k255), a_f)),
+      )
+    };
+    let sum = _mm256_add_epi32(
+      _mm256_add_epi32(_mm256_mullo_epi32(q_low, w_low), _mm256_mullo_epi32(q_g, w_g)),
+      _mm256_mullo_epi32(q_high, w_high),
+    );
+    // sum / 1000 as an exact magic multiply: floor(sum * 274877907 / 2^38)
+    // holds for every reachable sum (<= 65025 * 1000). `vpmuludq` works on
+    // the even 32-bit lanes, so even and odd pixels are multiplied separately
+    // and re-interleaved with one blend.
+    let even = _mm256_srli_epi64::<38>(_mm256_mul_epu32(sum, magic));
+    let odd = _mm256_slli_epi64::<32>(_mm256_srli_epi64::<38>(_mm256_mul_epu32(_mm256_srli_epi64::<32>(sum), magic)));
+    let luma = _mm256_min_epi32(_mm256_blend_epi32::<0xaa>(even, odd), full);
+    let luma = _mm256_and_si256(luma, nonzero);
+    let factor = if inverted { _mm256_sub_epi32(full, luma) } else { luma };
+    // Pack 8 x u32 factors to bytes (each 128-bit lane holds its 4 factors
+    // repeated 4x after the two lane-local pack steps), then replicate each
+    // byte across its pixel's 4 channel lanes.
+    let f16 = _mm256_packus_epi32(factor, factor);
+    let f8 = _mm256_packus_epi16(f16, f16);
+    let rep = _mm256_shuffle_epi8(f8, rep_shuf);
+    let d = load(dpx.as_ptr().cast());
+    let l = div255_round(_mm256_mullo_epi16(lo(d), lo(rep)));
+    let h = div255_round(_mm256_mullo_epi16(hi(d), hi(rep)));
+    store(dpx.as_mut_ptr().cast(), pack(l, h));
+  }
+}
+
+/// Uniform-factor modulation, 8 pixels per iteration (see
+/// [`super::modulate_uniform`]).
+#[target_feature(enable = "avx2")]
+pub(super) fn modulate_uniform_avx2(dst: &mut [u32], factor: u8) {
+  let f = _mm256_set1_epi16(i16::from(factor));
+  for dpx in dst.chunks_exact_mut(8) {
+    let d = load(dpx.as_ptr().cast());
+    let l = div255_round(_mm256_mullo_epi16(lo(d), f));
+    let h = div255_round(_mm256_mullo_epi16(hi(d), f));
+    store(dpx.as_mut_ptr().cast(), pack(l, h));
+  }
+}
+
+/// Fused single-mask factor + modulation, 8 pixels per iteration (see
+/// [`super::modulate_coverage`]). Coverage bytes are widened to u16 lanes,
+/// scaled by opacity with rounded `/255` (inverted / subtract modes flip
+/// before / after), packed back to bytes, replicated across each pixel's
+/// four channel lanes with one `vpshufb`, and applied exactly like
+/// `modulate_avx2`.
+#[target_feature(enable = "avx2")]
+pub(super) fn modulate_coverage_avx2(dst: &mut [u32], cov: &[u8], mode: u8, inverted: bool, opacity: u8) {
+  let full = _mm256_set1_epi16(255);
+  let op = _mm256_set1_epi16(i16::from(opacity));
+  let subtract = mode == b's';
+  let rep_shuf = _mm256_setr_epi8(
+    0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
+  );
+  for (dpx, cpx) in dst.chunks_exact_mut(8).zip(cov.chunks_exact(8)) {
+    let c8 = _mm_cvtsi64_si128(u64::from_le_bytes(cpx.try_into().unwrap_or([0; 8])) as i64);
+    let mut factor = _mm256_cvtepu8_epi16(c8);
+    if inverted {
+      factor = _mm256_sub_epi16(full, factor);
+    }
+    factor = div255_round(_mm256_mullo_epi16(factor, op));
+    if subtract {
+      factor = _mm256_sub_epi16(full, factor);
+    }
+    // Pack 8 u16 factors to 8 bytes (duplicated in both 128-bit halves),
+    // broadcast, then replicate each byte across its pixel's 4 lanes.
+    let f8 = _mm_packus_epi16(_mm256_castsi256_si128(factor), _mm256_castsi256_si128(factor));
+    let rep = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(f8), rep_shuf);
+    let d = load(dpx.as_ptr().cast());
+    let l = div255_round(_mm256_mullo_epi16(lo(d), lo(rep)));
+    let h = div255_round(_mm256_mullo_epi16(hi(d), hi(rep)));
+    store(dpx.as_mut_ptr().cast(), pack(l, h));
   }
 }

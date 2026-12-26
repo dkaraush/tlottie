@@ -13,7 +13,7 @@
 
 use core::arch::wasm32::{
   f32x4, f32x4_abs, f32x4_add, f32x4_ge, f32x4_lt, f32x4_max, f32x4_min, f32x4_mul, f32x4_neg, f32x4_splat, f32x4_sqrt, f32x4_sub, i16x8_all_true, u16x8, u16x8_add, u16x8_eq, u16x8_extend_high_u8x16,
-  u16x8_extend_low_u8x16, u16x8_max, u16x8_min, u16x8_mul, u16x8_shr, u16x8_splat, u16x8_sub, u32x4_all_true, u32x4_eq, u32x4_extract_lane, u32x4_splat, u32x4_trunc_sat_f32x4, u8x16,
+  u16x8_extend_low_u8x16, u16x8_max, u16x8_min, u16x8_mul, u16x8_shr, u16x8_splat, u16x8_sub, u32x4_all_true, u32x4_eq, u32x4_extract_lane, u32x4_splat, u32x4_trunc_sat_f32x4, u8x16, u8x16_all_true, u8x16_eq, u8x16_splat,
   u8x16_narrow_i16x8, u8x16_swizzle, v128, v128_and, v128_bitselect, v128_load, v128_store,
 };
 
@@ -462,5 +462,55 @@ pub(super) fn focal_lut_over_wasm(dst: &mut [u32], lut: &[u32], g0x: f32, g0y: f
     let valid = v128_and(v128_and(f32x4_ge(det, zero), f32x4_ge(f32x4_mul(rv, root), zero)), f32x4_lt(f32x4_abs(root), inf));
     lut_blend_over_k255(chunk, lut, lut_indices(root, valid, scalev));
     kf = f32x4_add(kf, four);
+  }
+}
+
+/// Per-pixel modulation by an 8-bit mask, 4 pixels per iteration; mirrors
+/// the SSE2 kernel's replication swizzle and uniform-chunk shortcuts.
+pub(super) fn modulate_wasm(dst: &mut [u32], mask: &[u8]) {
+  for (dpx, mpx) in dst.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+    let mw = u32::from_le_bytes(mpx.try_into().unwrap_or([0; 4]));
+    let rep = u8x16_swizzle(u32x4_splat(mw), rep4());
+    if u8x16_all_true(u8x16_eq(rep, u8x16_splat(255))) {
+      continue;
+    }
+    if u8x16_all_true(u8x16_eq(rep, u8x16_splat(0))) {
+      // SAFETY: chunks_exact_mut(4) guarantees exactly 4 u32 (16 bytes) at dpx.
+      #[allow(unsafe_code)]
+      unsafe {
+        v128_store(dpx.as_mut_ptr().cast::<v128>(), u32x4_splat(0))
+      };
+      continue;
+    }
+    // SAFETY: same 16-byte span as the store above.
+    #[allow(unsafe_code)]
+    let d = unsafe { v128_load(dpx.as_ptr().cast::<v128>()) };
+    let l = div255_round(u16x8_mul(u16x8_extend_low_u8x16(d), u16x8_extend_low_u8x16(rep)));
+    let h = div255_round(u16x8_mul(u16x8_extend_high_u8x16(d), u16x8_extend_high_u8x16(rep)));
+    let out = u8x16_narrow_i16x8(l, h);
+    // SAFETY: same 16-byte span as the load above.
+    #[allow(unsafe_code)]
+    unsafe {
+      v128_store(dpx.as_mut_ptr().cast::<v128>(), out)
+    };
+  }
+}
+
+/// Uniform-factor modulation, 4 pixels per iteration (see
+/// [`super::modulate_uniform`]).
+pub(super) fn modulate_uniform_wasm(dst: &mut [u32], factor: u8) {
+  let f = u16x8_splat(u16::from(factor));
+  for dpx in dst.chunks_exact_mut(4) {
+    // SAFETY: chunks_exact_mut(4) guarantees exactly 4 u32 (16 bytes) at dpx.
+    #[allow(unsafe_code)]
+    let d = unsafe { v128_load(dpx.as_ptr().cast::<v128>()) };
+    let l = div255_round(u16x8_mul(u16x8_extend_low_u8x16(d), f));
+    let h = div255_round(u16x8_mul(u16x8_extend_high_u8x16(d), f));
+    let out = u8x16_narrow_i16x8(l, h);
+    // SAFETY: same 16-byte span as the load above.
+    #[allow(unsafe_code)]
+    unsafe {
+      v128_store(dpx.as_mut_ptr().cast::<v128>(), out)
+    };
   }
 }

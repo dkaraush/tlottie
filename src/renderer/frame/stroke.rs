@@ -574,6 +574,7 @@ pub(crate) fn stroke_polyline(
   miter_limit: f32,
   pool: &mut Vec<Vec<Vec2>>,
   segments: &mut Vec<StrokeSegment>,
+  anchors: &mut Vec<bool>,
   out: &mut Vec<Contour>,
   _solo: bool,
   budget: &Budget,
@@ -586,7 +587,7 @@ pub(crate) fn stroke_polyline(
   pts.clear();
   budget.points(points.len())?;
   pts.try_reserve(points.len()).map_err(|_| Error::LimitExceeded(Limit::RenderMemory))?;
-  let mut anchors = Vec::new();
+  anchors.clear();
   anchors.try_reserve(points.len()).map_err(|_| Error::LimitExceeded(Limit::RenderMemory))?;
   for (index, point) in points.iter().enumerate() {
     if !(point.x.is_finite() && point.y.is_finite()) {
